@@ -1,0 +1,19 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+[[patches]]
+[patches.module]
+source = "lib/util.lua"
+name = "song_select_reimagined.util"
+
+[[patches]]
+[patches.module]
+source = "lib/ui.lua"
+name = "song_select_reimagined.ui"
+
+[[patches]]
+[patches.module]
+source = "lib/library.lua"
+name = "song_select_reimagined.library"

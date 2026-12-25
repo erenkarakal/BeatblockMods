@@ -1,0 +1,65 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# ===========================================================================
+# Tap sorting on demand
+#
+# newTap() sorted all of cs.taps after every spawned tap note. Multiple notes
+# can spawn in one event pass before updateTaps() runs, and no consumer reads
+# cs.taps in between (newTap's duplicate scan is order-independent, and note
+# code only reads tapManager fields). newTap now just appends and marks
+# cs.tapsDirty; updateTaps sorts once at the start when the flag is set.
+# ===========================================================================
+[[patches]]
+[patches.pattern]
+target = "obj/GameManager.lua"
+pattern = '''table.insert(cs.taps,tap)
+
+table.sort(cs.taps,function(a,b)
+return a.beat < b.beat
+end)
+
+return tap'''
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+	table.insert(cs.taps,tap)
+	cs.tapsDirty = true
+
+	return tap
+'''
+
+[[patches]]
+[patches.pattern]
+target = "obj/GameManager.lua"
+pattern = "function GameManager:getTapInputs(playerId)"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [tap sort fast path] sort the tap list once after new taps were appended
+function GameManager:sortTapsIfDirty()
+	if cs.tapsDirty then
+		table.sort(cs.taps, function(a, b) return a.beat < b.beat end)
+		cs.tapsDirty = nil
+	end
+end
+
+'''
+
+[[patches]]
+[patches.pattern]
+target = "obj/GameManager.lua"
+pattern = '''local pressed, released
+local hitTap = false'''
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+	local pressed, released
+	local hitTap = false
+	self:sortTapsIfDirty()
+'''

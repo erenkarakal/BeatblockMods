@@ -1,0 +1,109 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# ===========================================================================
+# Effect-canvas clear gate
+#
+# GameManager:draw switched render targets and cleared recolor/displace/halftone
+# effect canvases every frame in every level, even when nothing draws into them.
+# At resetLevel the level events are scanned once for anything that can write to
+# those canvases (effectCanvas fields, ShaderBackground, SpiralBG, MonitorTheme,
+# or a var targeting effectCanvas). Runtime decos that use effectCanvas set
+# cs.vfx.needsEffectCanvas themselves in Deco:drawMirrored, so tag-created or
+# dynamically enabled decos are covered from their first draw.
+#
+# At resetLevel the canvases are put in the exact state a clear leaves them in
+# (empty, with displace neutral grey). That matches the first frame a runtime
+# effectCanvas deco writes, and levels that need clearing run the original clear
+# block in GameManager:draw. Editor mode always clears.
+# ===========================================================================
+[[patches]]
+[patches.pattern]
+target = "obj/GameManager.lua"
+pattern = "cs.vfx.oldDitherLogic = false"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+	-- [effect canvas gate] scan level events once for effect-canvas writers
+	local needsEffectCanvas = cs.editMode and true or false
+	local levelEvents = cs.level and cs.level.events
+	if levelEvents then
+		for i = 1, #levelEvents do
+			local e = levelEvents[i]
+			if e.effectCanvas or e.effectCanvasRaw or e.effectCanvasType then
+				needsEffectCanvas = true
+			end
+			if e.type == 'shader_background' then
+				needsEffectCanvas = true
+			end
+			if e.objectName == 'SpiralBG' or e.objectName == 'MonitorTheme' then
+				needsEffectCanvas = true
+			end
+			local var = e.var
+			if type(var) == 'string' and string.find(var, 'effectCanvas', 1, true) then
+				needsEffectCanvas = true
+			end
+			if needsEffectCanvas then
+				break
+			end
+		end
+	end
+	cs.vfx.needsEffectCanvas = needsEffectCanvas
+	do
+		local ec = cs.vfx.effectCanvas
+		local oldCanvas = love.graphics.getCanvas()
+		love.graphics.setCanvas(ec.recolor)
+		love.graphics.clear()
+		love.graphics.setCanvas(ec.displace)
+		love.graphics.clear(128/255, 128/255, 128/255, 1)
+		love.graphics.setCanvas(ec.halftone)
+		love.graphics.clear()
+		love.graphics.setCanvas(oldCanvas)
+	end
+'''
+
+[[patches]]
+[patches.pattern]
+target = "obj/GameManager.lua"
+pattern = '''--clear effect canvas
+love.graphics.setCanvas(cs.vfx.effectCanvas.recolor)
+love.graphics.clear()
+love.graphics.setCanvas(cs.vfx.effectCanvas.displace)
+love.graphics.clear(128/255,128/255,128/255,1)
+love.graphics.setCanvas(cs.vfx.effectCanvas.halftone)
+love.graphics.clear()'''
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+	--clear effect canvas
+	if cs.vfx.needsEffectCanvas then
+		love.graphics.setCanvas(cs.vfx.effectCanvas.recolor)
+		love.graphics.clear()
+		love.graphics.setCanvas(cs.vfx.effectCanvas.displace)
+		love.graphics.clear(128/255,128/255,128/255,1)
+		love.graphics.setCanvas(cs.vfx.effectCanvas.halftone)
+		love.graphics.clear()
+	end
+'''
+
+[[patches]]
+[patches.pattern]
+target = "obj/deco/Deco.lua"
+pattern = "return Deco"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [effect canvas gate] mark canvas use as soon as a deco draws to an effect canvas
+local decoEffectCanvasMirrored = Deco.drawMirrored
+function Deco:drawMirrored(skipSetColor)
+	if self.effectCanvas and cs and cs.vfx then
+		cs.vfx.needsEffectCanvas = true
+	end
+	return decoEffectCanvasMirrored(self, skipSetColor)
+end
+'''

@@ -1,0 +1,140 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# ===========================================================================
+# Deco:draw per-deco allocations
+#
+# Every visible deco allocated two transform-save tables ({x,y} and {sx,sy}),
+# and every deco parented to "@player" allocated a proxy table and a closure
+# per frame. The transform is now saved only when the deco has a parent (the
+# only case where draw mutates it) using scalars, and the @player proxy is one
+# shared table (callers only read its fields and its getParent returns nil).
+# The parent transform loop hoists rotation/scale influence values and computes
+# cos/sin once per parent instead of calling math.rad/cos/sin repeatedly.
+# Draw order, colour() call, visibility conditions, effectCanvas branching and
+# drawMirrored/drawMain behaviour are unchanged.
+# ===========================================================================
+[[patches]]
+[patches.pattern]
+target = "obj/deco/Deco.lua"
+pattern = "return Deco"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [Deco draw fast path] shared @player proxy + scalar transform save
+local decoOptPlayerProxy = { getParent = function() return nil end }
+
+function Deco:getParent()
+	if self.parentid == "" then
+		return nil
+	end
+
+	if self.parentid == "@player" then
+		local player = decoOptPlayerProxy
+		player.x = cs.p.x
+		player.y = cs.p.y
+		if (self.rotationinfluence % 1) == 0 then
+			player.r = cs.p.angle
+		else
+			player.r = self.cumulativeAngle
+		end
+		player.sx = cs.p.drawScale
+		player.sy = cs.p.drawScale
+		return player
+	end
+
+	return cs.vfx.deco[self.parentid] or cs.vfx.textdeco[self.parentid] or cs.vfx.shapedeco[self.parentid]
+end
+
+function Deco:draw(isOnTop)
+	color()
+	prof.push('Deco draw')
+	if self.shader == '' then self.shader = nil end
+
+	self.cumulativeAngle = self.cumulativeAngle + cs.p.angleDelta
+
+	if self.hide or (not self.hasMoved) or self.sx == 0 or self.sy == 0 or not (self.ditherpercent > 0)
+		or (self.drawLayer == 'ontop' and (not isOnTop) and not (cs.split and self.isGameplayObject)) then
+		prof.pop('Deco draw')
+		return
+	end
+
+	local hasParent = self.parentid ~= ""
+	local oldx, oldy, oldrot, oldsx, oldsy
+	if hasParent then
+		oldx, oldy, oldrot, oldsx, oldsy = self.x, self.y, self.r, self.sx, self.sy
+		local parent = self:getParent()
+		if not parent then
+			cs:playbackError("Deco parent not found: " .. self.parentid)
+			return true
+		end
+
+		local totalRotation = self.r
+		local totalX = self.x
+		local totalY = self.y
+		local totalSX = self.sx
+		local totalSY = self.sy
+		local rotInfl = self.rotationinfluence and self.rotationinfluence or 1
+		local scaleInfl = self.scaleinfluence or 0
+		local rotationMode = self.rotationMode
+		local onlyScaleDistance = self.onlyScaleDistance
+
+		while parent do
+			if rotationMode ~= 'position' then
+				totalRotation = totalRotation + parent.r * rotInfl
+			end
+
+			local x, y = totalX, totalY
+			local pscaleX, pscaleY = 1, 1
+			if scaleInfl ~= 0 then
+				pscaleX = math.abs(parent.sx) ^ scaleInfl
+				pscaleY = math.abs(parent.sy) ^ scaleInfl
+				if not onlyScaleDistance then
+					totalSX = (parent.sx < 0 and -1 or 1) * totalSX * pscaleX
+					totalSY = (parent.sy < 0 and -1 or 1) * totalSY * pscaleY
+				end
+			end
+
+			local parentRadians = math.rad(parent.r * rotInfl)
+			local cosP, sinP = math.cos(parentRadians), math.sin(parentRadians)
+			totalX = (x * cosP - y * sinP) * pscaleX + parent.x
+			totalY = (x * sinP + y * cosP) * pscaleY + parent.y
+
+			parent = parent:getParent()
+		end
+
+		self.r = totalRotation
+		if rotationMode ~= 'angle' then
+			self.x = totalX
+			self.y = totalY
+		end
+		self.sx = totalSX
+		self.sy = totalSY
+	end
+
+	if self.effectCanvas then
+		local oldCanvas = love.graphics.getCanvas()
+		love.graphics.setCanvas(cs.vfx.effectCanvas[self.effectCanvasType])
+		if self.effectCanvasRaw then
+			color()
+			self:drawMirrored(true)
+		else
+			love.graphics.setColor(self.ecRecolorR / 255, self.ecRecolorG / 255, self.ecRecolorB / 255,
+				self.ecRecolorA / 255)
+			self:drawMirrored(true)
+		end
+		love.graphics.setCanvas(oldCanvas)
+	else
+		self:drawMirrored()
+	end
+
+	if hasParent then
+		self.x, self.y, self.r, self.sx, self.sy = oldx, oldy, oldrot, oldsx, oldsy
+	end
+
+	prof.pop('Deco draw')
+end
+'''

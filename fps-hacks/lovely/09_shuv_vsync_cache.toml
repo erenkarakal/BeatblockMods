@@ -1,0 +1,29 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# shuv.start called love.window.setVSync(-1) or setVSync(0) every frame.
+# Cache the last applied state on shuv and only touch the swap interval when
+# savedata.options.graphics.vsync changes. First call always applies because
+# shuv.lastVsync is nil. Only reads savedata, never writes it.
+[[patches]]
+[patches.pattern]
+target = "lib/shuv.lua"
+pattern = '''-- Sets VSync mode
+if savedata.options.graphics.vsync then
+love.window.setVSync(-1)
+else
+love.window.setVSync(0)
+end'''
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+-- [shuv fast path] only touch the swap interval when the setting changes
+local vsync = savedata.options.graphics.vsync and true or false
+if shuv.lastVsync ~= vsync then
+	shuv.lastVsync = vsync
+	love.window.setVSync(vsync and -1 or 0)
+end
+'''

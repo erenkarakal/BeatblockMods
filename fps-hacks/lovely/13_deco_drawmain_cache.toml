@@ -1,0 +1,109 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# ===========================================================================
+# Deco:drawMain shared-shader uniform cache
+#
+# Every visible deco bound shaders.decoMultiShader and re-sent five uniforms
+# (uvx, uvy, recol, alphadither, colordither) plus allocated a {1,1,1} table.
+# Those uniforms persist on the shader object between draw calls, so remember
+# the last sent value per shader object and only send values that changed.
+# The cache is keyed by shader object and reset when SmileMidi writes
+# alphadither=1 directly to the same shader. The {1,1,1} literal is shared.
+#
+# Kept identical: shader bind/unbind per deco, blend mode, getColor/setColor
+# alpha compounding (important for mirrored decos and effectCanvas), and the
+# draw order.
+# ===========================================================================
+[[patches]]
+[patches.pattern]
+target = "obj/deco/Deco.lua"
+pattern = "return Deco"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [deco drawMain fast path] skip unchanged decoMultiShader uniforms
+local decoOptWhite = { 1, 1, 1 }
+local decoOptShader
+local decoOptUvx, decoOptUvy, decoOptRecol, decoOptAlpha, decoOptColor
+
+function Deco:resetMultiShaderCache()
+	decoOptShader = nil
+	decoOptUvx, decoOptUvy, decoOptRecol, decoOptAlpha, decoOptColor = nil, nil, nil, nil, nil
+end
+
+function Deco:drawMain(skipSetColor)
+	prof.push('Deco drawMain')
+	local shader = shaders.decoMultiShader
+	love.graphics.setShader(shader)
+	if decoOptShader ~= shader then
+		decoOptShader = shader
+		decoOptUvx, decoOptUvy, decoOptRecol, decoOptAlpha, decoOptColor = nil, nil, nil, nil, nil
+	end
+
+	local uvx, uvy = 0, 0
+	if self.tiling and not self.shader then
+		uvx, uvy = self.uvx, self.uvy
+	end
+	if decoOptUvx ~= uvx then
+		shader:send('uvx', uvx)
+		decoOptUvx = uvx
+	end
+	if decoOptUvy ~= uvy then
+		shader:send('uvy', uvy)
+		decoOptUvy = uvy
+	end
+	local recol = (self.recolor == -1 or self.effectCanvas) and 0 or 1
+	if decoOptRecol ~= recol then
+		shader:send('recol', recol)
+		decoOptRecol = recol
+	end
+	local alphadither = (self.alphadither or self.ditherpercent < 1) and 1 or 0
+	if decoOptAlpha ~= alphadither then
+		shader:send('alphadither', alphadither)
+		decoOptAlpha = alphadither
+	end
+	local colordither = self.colordither and 1 or 0
+	if decoOptColor ~= colordither then
+		shader:send('colordither', colordither)
+		decoOptColor = colordither
+	end
+
+	local c = (recol == 0) and decoOptWhite or colors[self.recolor]
+	local dp = self.ditherpercent
+	if cs.vfx.oldDitherLogic then dp = dp ^ 2 end
+
+	if not skipSetColor then
+		local r, g, b, a = love.graphics.getColor()
+		love.graphics.setColor(c[1], c[2], c[3], dp * a)
+	else
+		local r, g, b, a = love.graphics.getColor()
+		love.graphics.setColor(r, g, b, dp * a)
+	end
+
+	love.graphics.setBlendMode("alpha")
+	if self.shader then
+		love.graphics.draw(self:getBackBuff(), 0, 0)
+	else
+		self:drawSprite()
+	end
+	love.graphics.setShader()
+	prof.pop('Deco drawMain')
+end
+'''
+
+[[patches]]
+[patches.pattern]
+target = "obj/level/smile/SmileMidi.lua"
+pattern = "shaders.decoMultiShader:send('alphadither', 1)"
+position = "after"
+match_indent = true
+times = 1
+payload = '''
+	if Deco and Deco.resetMultiShaderCache then
+		Deco:resetMultiShaderCache()
+	end
+'''

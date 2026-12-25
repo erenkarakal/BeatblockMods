@@ -1,0 +1,170 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# ===========================================================================
+# g3d camera/model caching
+#
+# 1. Camera3D:draw called g3d.camera.setCurrent (which always rebuilt the
+#    projection and view matrices) and then camera:lookAt (which rebuilt the
+#    view matrix again). updateViewMatrix/updateProjectionMatrix now compare
+#    their scalar inputs and skip unchanged rebuilds, bumping a version counter
+#    when a matrix really changes. updateOrthographicMatrix invalidates the
+#    projection cache.
+# 2. model:updateMatrix always allocated an identity rotation matrix and ran
+#    a 4x4 multiply even when postRot was {0,0,0}; skip that transform when
+#    all three postRot components are zero (identity, same resulting matrix).
+# 3. model:draw re-sent viewMatrix and projectionMatrix for every mesh; cache
+#    the last sent camera + view/projection versions per shader object.
+#    modelMatrix is still sent every draw. drawHull is untouched.
+# ===========================================================================
+[[patches]]
+[patches.pattern]
+target = "lib/g3d/camera.lua"
+pattern = '''function camera:updateViewMatrix()
+self.viewMatrix:setViewMatrix(self.position, self.target, self.up)
+end'''
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+function camera:updateViewMatrix()
+	local p, t, u = self.position, self.target, self.up
+	local k = self._viewKey
+	if k and k[1] == p[1] and k[2] == p[2] and k[3] == p[3]
+		and k[4] == t[1] and k[5] == t[2] and k[6] == t[3]
+		and k[7] == u[1] and k[8] == u[2] and k[9] == u[3] then
+		return
+	end
+	if not k then
+		k = {}
+		self._viewKey = k
+	end
+	k[1], k[2], k[3] = p[1], p[2], p[3]
+	k[4], k[5], k[6] = t[1], t[2], t[3]
+	k[7], k[8], k[9] = u[1], u[2], u[3]
+	self.viewMatrix:setViewMatrix(p, t, u)
+	self.viewVersion = (self.viewVersion or 0) + 1
+end
+'''
+
+[[patches]]
+[patches.pattern]
+target = "lib/g3d/camera.lua"
+pattern = '''function camera:updateProjectionMatrix()
+self.projectionMatrix:setProjectionMatrix(self.fov, self.nearClip, self.farClip, self.aspectRatio)
+end'''
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+function camera:updateProjectionMatrix()
+	local fov, near, far, aspect = self.fov, self.nearClip, self.farClip, self.aspectRatio
+	if self._projValid and self._projFov == fov and self._projNear == near
+		and self._projFar == far and self._projAspect == aspect then
+		return
+	end
+	self._projValid = true
+	self._projFov, self._projNear, self._projFar, self._projAspect = fov, near, far, aspect
+	self.projectionMatrix:setProjectionMatrix(fov, near, far, aspect)
+	self.projVersion = (self.projVersion or 0) + 1
+end
+'''
+
+[[patches]]
+[patches.pattern]
+target = "lib/g3d/camera.lua"
+pattern = '''function camera:updateOrthographicMatrix(size)
+self.projectionMatrix:setOrthographicMatrix(self.fov, size or 5, self.nearClip, self.farClip, self.aspectRatio)
+end'''
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+function camera:updateOrthographicMatrix(size)
+	self._projValid = false
+	self.projectionMatrix:setOrthographicMatrix(self.fov, size or 5, self.nearClip, self.farClip, self.aspectRatio)
+	self.projVersion = (self.projVersion or 0) + 1
+end
+'''
+
+[[patches]]
+[patches.pattern]
+target = "lib/g3d/model.lua"
+pattern = '''function model:updateMatrix()
+self.matrix:setTransformationMatrix(self.translation, self.rotation, self.scale)
+self.matrix:transform(createRotation(self.postRot))
+end'''
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+function model:updateMatrix()
+	self.matrix:setTransformationMatrix(self.translation, self.rotation, self.scale)
+	local postRot = self.postRot
+	if postRot and (postRot[1] ~= 0 or postRot[2] ~= 0 or postRot[3] ~= 0) then
+		self.matrix:transform(createRotation(postRot))
+	end
+end
+'''
+
+[[patches]]
+[patches.pattern]
+target = "lib/g3d/model.lua"
+pattern = '''function model:draw(shader, cam)
+shader = shader or self.shader
+cam = cam or camera.current()
+love.graphics.setShader(shader)
+shader:send("modelMatrix", self.matrix)
+shader:send("viewMatrix", cam:getViewMatrix())
+shader:send("projectionMatrix", cam:getProjectionMatrix())
+love.graphics.draw(self.mesh)
+love.graphics.setShader()
+end'''
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+local g3dOptShaderCamera = setmetatable({}, { __mode = "k" })
+
+function model:draw(shader, cam)
+	shader = shader or self.shader
+	cam = cam or camera.current()
+	love.graphics.setShader(shader)
+	shader:send("modelMatrix", self.matrix)
+	local cache = g3dOptShaderCamera[shader]
+	if not cache then
+		cache = {}
+		g3dOptShaderCamera[shader] = cache
+	end
+	local vv = cam.viewVersion or 0
+	if cache.viewCam ~= cam or cache.viewVersion ~= vv then
+		shader:send("viewMatrix", cam:getViewMatrix())
+		cache.viewCam = cam
+		cache.viewVersion = vv
+	end
+	local pv = cam.projVersion or 0
+	if cache.projCam ~= cam or cache.projVersion ~= pv then
+		shader:send("projectionMatrix", cam:getProjectionMatrix())
+		cache.projCam = cam
+		cache.projVersion = pv
+	end
+	love.graphics.draw(self.mesh)
+	love.graphics.setShader()
+end
+'''
+
+[[patches]]
+[patches.pattern]
+target = "lib/g3d/model.lua"
+pattern = "function model:drawHull(outlineColor, lineWidth, modelColor,cam)"
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+function model:drawHull(outlineColor, lineWidth, modelColor, cam)
+	-- drawHull writes view/projection directly; invalidate cached camera matrices
+	g3dOptShaderCamera[self.hullShader] = nil
+	g3dOptShaderCamera[self.shader] = nil
+'''

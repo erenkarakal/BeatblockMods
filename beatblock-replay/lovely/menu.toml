@@ -1,0 +1,25 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+[[patches]]
+[patches.pattern]
+target = "states/Menu.lua"
+pattern = "self.mainMenu:addOption('credits',function()"
+position = "before"
+payload = '''
+self.mainMenu:addOption('replays', function()
+	cs = bs.load('Replays')
+	self.menuMusicManager:clearOnBeatHooks()
+	self:leave()
+	cs.menuMusicManager = self.menuMusicManager
+	cs.bg = self.bg
+	cs:init()
+end, 17 * 2, nil, sprites.menu.replays)
+local replaysOptions = self.mainMenu.options[self.mainMenu.submenu]
+local replaysOption = replaysOptions[#replaysOptions]
+replaysOption.text = "Replays"
+replaysOption.width = self.mainMenu:calculateWidth(replaysOption)
+'''
+match_indent = true

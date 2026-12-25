@@ -1,0 +1,184 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# Entity manager update/draw fast path.
+# Replaces em.update and em.draw with reusable layer buckets so no per-entity
+# closure/arg table is allocated through deeper.queue. Split-screen rendering
+# and PROF_CAPTURE fall back to the original em.draw unchanged.
+[[patches]]
+[patches.pattern]
+target = "lib/entityman.lua"
+pattern = "return em"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [entityman fast path] reusable layer buckets
+local emDrawBuckets = {}
+local emDrawKeys = {}
+local emDrawKeyCount = 0
+local emUpdateBuckets = {}
+local emUpdateKeys = {}
+local emUpdateKeyCount = 0
+local emDrawOriginal = em.draw
+
+local function emResetLayers(buckets, keys, keyCount)
+	for k = 1, keyCount do
+		local b = buckets[keys[k]]
+		local n = b.n
+		for j = 1, n do
+			b[j] = nil
+		end
+		b.n = 0
+	end
+end
+
+function em.update(dt)
+	local oldKeyCount = emUpdateKeyCount
+	emResetLayers(emUpdateBuckets, emUpdateKeys, oldKeyCount)
+	local keyCount = 0
+	local ents = entities
+	local paused = em.paused
+	for i = 1, #ents do
+		local v = ents[i]
+		if (not v.skipUpdate) and (not v.isObjectInactive) and ((not paused) or v.runonpause) then
+			local rawLayer = v.upLayer
+			if type(rawLayer) ~= "number" then
+				print("Error: deep.queue(): passed index is not a number")
+			else
+				local layer = helpers.round(rawLayer, true)
+				local b = emUpdateBuckets[layer]
+				if not b then
+					b = { n = 0 }
+					emUpdateBuckets[layer] = b
+				end
+				local n = b.n + 1
+				b.n = n
+				b[n] = v
+				if n == 1 then
+					keyCount = keyCount + 1
+					emUpdateKeys[keyCount] = layer
+				end
+			end
+		end
+	end
+	for i = keyCount + 1, oldKeyCount do
+		emUpdateKeys[i] = nil
+	end
+	emUpdateKeyCount = keyCount
+	if keyCount > 1 then
+		table.sort(emUpdateKeys)
+	end
+	for k = 1, keyCount do
+		local b = emUpdateBuckets[emUpdateKeys[k]]
+		for j = 1, b.n do
+			em.update2(b[j], dt)
+		end
+	end
+end
+
+function em.draw()
+	if PROF_CAPTURE or cs.split then
+		return emDrawOriginal()
+	end
+	local inOutline = false
+	local wasInOutline = false
+	local renderCanvas = nil
+	local nilCanvas = love.graphics.getCanvas()
+	local oldKeyCount = emDrawKeyCount
+	emResetLayers(emDrawBuckets, emDrawKeys, oldKeyCount)
+	local keyCount = 0
+	local ents = entities
+	for i = 1, #ents do
+		local v = ents[i]
+		if (not v.skipRender) and (not v.isObjectInactive) then
+			local rawLayer = v.layer
+			if type(rawLayer) ~= "number" then
+				print("Error: deep.queue(): passed index is not a number")
+			else
+				local layer = helpers.round(rawLayer, true)
+				local b = emDrawBuckets[layer]
+				if not b then
+					b = { n = 0 }
+					emDrawBuckets[layer] = b
+				end
+				local n = b.n + 1
+				b.n = n
+				b[n] = v
+				if n == 1 then
+					keyCount = keyCount + 1
+					emDrawKeys[keyCount] = layer
+				end
+			end
+		end
+	end
+	for i = keyCount + 1, oldKeyCount do
+		emDrawKeys[i] = nil
+	end
+	emDrawKeyCount = keyCount
+	if keyCount > 1 then
+		table.sort(emDrawKeys)
+	end
+
+	for k = 1, keyCount do
+		local b = emDrawBuckets[emDrawKeys[k]]
+		for j = 1, b.n do
+			local v = b[j]
+			if not (v.delete or v.skipRender) then
+				if v.renderCanvas ~= renderCanvas then
+					if v.renderCanvas then
+						if inOutline then
+							wasInOutline = true
+							inOutline = false
+							Outline.stopOutline(cs.outline)
+						end
+						love.graphics.setCanvas(v.renderCanvas or nilCanvas)
+					else
+						love.graphics.setCanvas(v.renderCanvas or nilCanvas)
+						if wasInOutline then
+							inOutline = true
+							wasInOutline = false
+							Outline.startOutline()
+						end
+					end
+					renderCanvas = v.renderCanvas
+				end
+
+				if not renderCanvas then
+					if cs.outline then
+						if v.batchOutline then
+							if not inOutline then
+								inOutline = true
+								Outline.startOutline()
+							end
+						else
+							if inOutline then
+								inOutline = false
+								Outline.stopOutline(cs.outline)
+							end
+						end
+					end
+				end
+
+				v:draw()
+
+				if inOutline then
+					love.graphics.setCanvas(Outline.usingCanvas[#Outline.usingCanvas])
+				elseif v.renderCanvas then
+					love.graphics.setCanvas(v.renderCanvas)
+				else
+					love.graphics.setCanvas(nilCanvas)
+				end
+			end
+		end
+	end
+
+	love.graphics.setCanvas(nilCanvas)
+	if inOutline then
+		Outline.stopOutline(cs.outline)
+	end
+	em.dodelete()
+end
+'''

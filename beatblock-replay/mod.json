@@ -1,0 +1,7 @@
+{
+	"id": "beatblock-replay",
+	"name": "Beatblock Replay",
+	"author": "karakulak",
+	"description": "Record runs, play them back, and exports them as video",
+	"version": "1.0.0"
+}

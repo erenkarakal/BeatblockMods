@@ -1,0 +1,24 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# shuv.finish copied the entire frame into shuv.lastFrame every frame:
+#   love.graphics.setCanvas(shuv.lastFrame)
+#   love.graphics.draw(shuv.canvas,0,0)
+#   love.graphics.setCanvas()
+# shuv.lastFrame is only ever written (init/internal_rescale/setCanvas); nothing
+# in the game or installed mods reads it. GameManager.lastFrame and replay's
+# export.lastFrame are separate canvases and are untouched.
+[[patches]]
+[patches.pattern]
+target = "lib/shuv.lua"
+pattern = '''love.graphics.setCanvas(shuv.lastFrame)
+love.graphics.draw(shuv.canvas,0,0)
+love.graphics.setCanvas()'''
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+-- [shuv fast path] lastFrame copy removed: the canvas is never read
+'''

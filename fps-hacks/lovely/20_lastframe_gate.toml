@@ -1,0 +1,73 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# ===========================================================================
+# lastFrame render gate
+#
+# GameManager:endOnTopShader rendered the whole 600x360 gameplay canvas into
+# self.lastFrame every frame. lastFrame is only sampled by Hall-of-Mirrors
+# (cs.vfx.hom) and by deco shaders that sample the `frame` uniform. At
+# resetLevel, needsLastFrame is seeded true when the level contains a `hom`
+# event; Deco:drawMirrored sets it at runtime whenever a deco using any deco
+# shader is drawn (covers tag-created or dynamically added shader decos before
+# endOnTopShader runs in the same frame). Levels that use neither skip the
+# full-screen render-to-canvas and its closure every frame.
+#
+# AFT canvas rendering, deco shader uniform updates and on-top deco draws are
+# untouched.
+# ===========================================================================
+[[patches]]
+[patches.pattern]
+target = "obj/GameManager.lua"
+pattern = "cs.vfx.hom = false"
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+	cs.vfx.hom = false
+	cs.vfx.needsLastFrame = false
+	if cs.level and cs.level.events then
+		local levelEvents = cs.level.events
+		for i = 1, #levelEvents do
+			if levelEvents[i].type == 'hom' then
+				cs.vfx.needsLastFrame = true
+				break
+			end
+		end
+	end
+'''
+
+[[patches]]
+[patches.pattern]
+target = "obj/GameManager.lua"
+pattern = '''function GameManager:endOnTopShader()
+self.lastFrame:renderTo(function() self:drawCanv() end)'''
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+function GameManager:endOnTopShader()
+	if cs.vfx.needsLastFrame then
+		self.lastFrame:renderTo(function() self:drawCanv() end)
+	end
+'''
+
+[[patches]]
+[patches.pattern]
+target = "obj/deco/Deco.lua"
+pattern = "return Deco"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [lastFrame gate] any deco shader may sample the frame uniform; mark the level
+local decoLastFrameMirrored = Deco.drawMirrored
+function Deco:drawMirrored(skipSetColor)
+	if self.shader and self.shader ~= '' and cs and cs.vfx then
+		cs.vfx.needsLastFrame = true
+	end
+	return decoLastFrameMirrored(self, skipSetColor)
+end
+'''

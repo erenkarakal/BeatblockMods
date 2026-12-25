@@ -1,0 +1,111 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# Hold:getPoints runs every frame for every visible hold, minehold and trace
+# (Hold:draw, Trace:draw). The original allocates two coordinate tables per
+# distance call, a fresh points table per call and re-does the flux.easing
+# lookup inside helpers.interpolate for every point.
+#
+# This replaces it with a version that reuses self._holdPoints (stale tail
+# truncated to nil), hoists loop invariants and the eased endpoints, and keeps
+# every distance, segment clamp, angle, cull, mineStripe and addLight call
+# identical to the original.
+[[patches]]
+[patches.pattern]
+target = "obj/notes/Hold.lua"
+pattern = "return Hold"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [hold fast path] reusable polyline, hoisted loop invariants
+function Hold:getPoints(completion, addLights)
+	local ox, oy = self.ox, self.oy
+	local dx, dy = self.x - ox, self.y - oy
+	local len1 = math.sqrt(dx * dx + dy * dy)
+	dx, dy = self.x2 - ox, self.y2 - oy
+	local len2 = math.sqrt(dx * dx + dy * dy)
+
+	local points = self._holdPoints
+	if not points then
+		points = {}
+		self._holdPoints = points
+	end
+	local oldCount = #points
+	local pointCount = 0
+
+	local segments = self.segments
+	if segments == nil then
+		segments = math.floor(math.abs(self.drawAngle2 - self.drawAngle) + 12)
+	end
+	local limit = math.floor(cs.vfx.holdSegmentLimit)
+	if limit >= 1 and limit < segments then
+		segments = limit
+	end
+
+	local startingPoint = self.angle
+	if completion ~= 0 then
+		startingPoint = self.endAngle
+	end
+	local endPoint = self.angle2 + self.tesAngle
+	local easeFn = (self.holdEase and flux.easing[self.holdEase]) or flux.easing.linear
+	local beatOffset = self.hb - cs.cBeat
+	local duration = self.duration
+	local culling = cs.vfx.holdCulling
+	local cullLimit = cs.vfx.holdDistanceLimit
+	local cullExtend = cs.vfx.holdCullExtend
+	local darkness = nil
+	if addLights and cs.vfx then
+		darkness = cs.vfx.darkness
+	end
+	local mineStripe = self.mineStripe
+	local cutMine = completion > 0
+	local oneMinusCompletion = 1 - completion
+	local lenDelta = len2 - len1
+	local needsCut = false
+	local cos, sin, rad = math.cos, math.sin, math.rad
+
+	for i = 0, segments do
+		local t = i / segments
+		local angle_t = t * oneMinusCompletion + completion
+		local nextAngle = startingPoint + (endPoint - startingPoint) * easeFn(angle_t)
+
+		nextAngle = self:getVFXAngle(nextAngle, beatOffset + angle_t * duration)
+		nextAngle = rad(nextAngle - 90)
+
+		local nextDistance = len1 + lenDelta * t
+		if culling and nextDistance > cullLimit and pointCount >= 4 then
+			if cullExtend then
+				pointCount = pointCount + 2
+				points[pointCount - 1] = cos(nextAngle) * len2 + ox
+				points[pointCount] = sin(nextAngle) * len2 + oy
+			end
+			needsCut = true
+			break
+		end
+
+		if i == 0 and mineStripe and cutMine then
+			points[1] = cos(nextAngle) * (nextDistance - 2.5) + ox
+			points[2] = sin(nextAngle) * (nextDistance - 2.5) + oy
+			pointCount = 2
+		end
+
+		local px = cos(nextAngle) * nextDistance + ox
+		local py = sin(nextAngle) * nextDistance + oy
+		pointCount = pointCount + 2
+		points[pointCount - 1] = px
+		points[pointCount] = py
+
+		if darkness then
+			darkness.addLight(px, py)
+		end
+	end
+
+	for k = pointCount + 1, oldCount do
+		points[k] = nil
+	end
+	return points, needsCut
+end
+'''

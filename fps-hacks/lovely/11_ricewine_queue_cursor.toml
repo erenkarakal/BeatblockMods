@@ -1,0 +1,154 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# ricewine:update scanned every queued tween every frame:
+#   for i,v in ipairs(self.queuedtweens) do
+#     if v.time <= self.beat and not v.run then ... end
+#   end
+# queuedtweens is sorted by rw:play and never pruned until stopAll(), while
+# gameplay appends entries at runtime (note eases, setColor, ...). Keep a cursor
+# over the time-sorted prefix and linearly scan the unsorted tail; fold the tail
+# into the sorted prefix with a stable merge once it grows past 64 entries.
+# Equal-time entries keep their existing order (tail is sorted stably by time,
+# prefix entries win ties over tail entries, matching original array order).
+#
+# State is keyed on the queue table identity because stopAll() replaces it.
+# Cursor resets on table change, length shrink, beat moving backwards and on
+# rw:play (which re-sorts the same table). rw:play increments self.qgen and
+# resets the cursor fields so an in-progress scan bails out cleanly.
+# The tween removal loop in update is deliberately left untouched.
+[[patches]]
+[patches.pattern]
+target = "lib/ricewine.lua"
+pattern = '''for i,v in ipairs(self.queuedtweens) do
+if v.time <= self.beat and not v.run then
+v.func()
+v.run = true
+end
+end'''
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+local queue = self.queuedtweens
+local qn = #queue
+local qsorted = self.qsorted or 0
+if self.qtable ~= queue then
+	self.qtable = queue
+	qsorted = 0
+	self.qindex = 1
+end
+if qn < qsorted then
+	qsorted = 0
+	self.qindex = 1
+end
+if self.qLastBeat and self.beat < self.qLastBeat then
+	self.qindex = 1
+end
+self.qLastBeat = self.beat
+if qn - qsorted > 64 then
+	local tail = {}
+	for i = qsorted + 1, qn do
+		tail[i - qsorted] = queue[i]
+	end
+	local tpos = {}
+	for i = 1, #tail do
+		tpos[tail[i]] = i
+	end
+	table.sort(tail, function(a, b)
+		if a.time ~= b.time then
+			return a.time < b.time
+		end
+		return tpos[a] < tpos[b]
+	end)
+	local merged = {}
+	local pi, ti, mi = 1, 1, 0
+	local tn = #tail
+	while pi <= qsorted and ti <= tn do
+		if queue[pi].time <= tail[ti].time then
+			mi = mi + 1
+			merged[mi] = queue[pi]
+			pi = pi + 1
+		else
+			mi = mi + 1
+			merged[mi] = tail[ti]
+			ti = ti + 1
+		end
+	end
+	while pi <= qsorted do
+		mi = mi + 1
+		merged[mi] = queue[pi]
+		pi = pi + 1
+	end
+	while ti <= tn do
+		mi = mi + 1
+		merged[mi] = tail[ti]
+		ti = ti + 1
+	end
+	for i = 1, qn do
+		queue[i] = merged[i]
+	end
+	qsorted = qn
+	self.qindex = 1
+end
+local qi = self.qindex or 1
+if qi > qsorted + 1 then
+	qi = qsorted + 1
+end
+local qgen = self.qgen
+local stale = false
+while qi <= qsorted do
+	local v = queue[qi]
+	if v.time > self.beat then
+		break
+	end
+	if not v.run then
+		v.func()
+		v.run = true
+		if self.qgen ~= qgen then
+			stale = true
+			break
+		end
+	end
+	qi = qi + 1
+end
+if not stale then
+	local ti = qsorted + 1
+	while ti <= #queue do
+		local v = queue[ti]
+		if v.time <= self.beat and not v.run then
+			v.func()
+			v.run = true
+			if self.qgen ~= qgen then
+				stale = true
+				break
+			end
+		end
+		ti = ti + 1
+	end
+end
+if not stale and self.queuedtweens == queue then
+	self.qsorted = qsorted
+	self.qindex = qi
+	self.qtable = queue
+end
+'''
+
+[[patches]]
+[patches.pattern]
+target = "lib/ricewine.lua"
+pattern = '''self.startBeat = beat
+self.beat = beat'''
+position = "after"
+match_indent = true
+times = 1
+payload = '''
+local queued = self.queuedtweens
+self.qtable = queued
+self.qsorted = #queued
+self.qindex = 1
+self.qLastBeat = nil
+self.qgen = (self.qgen or 0) + 1
+'''

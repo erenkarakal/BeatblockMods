@@ -1,0 +1,370 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# ===========================================================================
+# Web: LuaJIT-FFI point-array fast path (no compiled library)
+#
+# Velocity activates up to 5 Web entities (bisstars with 150 points plus
+# web1e..web4e).  The original Web:update allocated a new Rectangle + found
+# table + exclude table per point, ran quadtree query/insert per point and then
+# destroyed/rebuilt the tree every frame.  Web:draw queried the tree per point
+# even when range was 0 and called zero-radius circles.
+#
+# This override keeps each Web's point state in a persistent FFI array of
+# structs (x, y, vx, vy) and computes neighbour forces with a direct ordered
+# pair loop, skipping it entirely when forceRange <= 0 or forceVel == 0.
+# Web:draw and the two impulse methods use direct point loops and skip
+# connections when range == 0 and circles when circleSize <= 0.
+#
+# Pure LuaJIT FFI only: no DLL, no platform-specific code.  If ffi is missing
+# the original methods are left untouched.  When quadViz is true the original
+# quadtree update/draw/impulses (which this code captures before overriding)
+# are used, so the quadtree debug view still works.
+#
+# Math/behaviour notes:
+#  * drag uses the same vx + (0 - vx) * (1 - exp(-dragFactor*dt)) form with the
+#    decay factor hoisted per frame.
+#  * cos(atan2(dy,dx)) * force and sin(atan2(dy,dx)) * force are replaced by
+#    (dx/dist) * force and (dy/dist) * force (the same vector; only float
+#    roundoff differs).
+#  * wind keeps exactly one math.random() call per existing point in order, and
+#    point creation keeps two calls per new point, so the global RNG sequence is
+#    unchanged.
+#  * point creation/removal still happens after updating the old points, in the
+#    same order and with the same maxPoints rules.
+#  * exclude tables are cleared in place instead of being replaced, preserving
+#    the original draw/double-draw semantics (including multiple draws between
+#    updates) without allocating one table per point per frame.
+# ===========================================================================
+[[patches]]
+[patches.pattern]
+target = "obj/level/terabyte/Web.lua"
+pattern = "return Web"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [web ffi fast path] LuaJIT FFI point arrays + direct neighbour loops
+do
+	local ffi_ok, ffi = pcall(require, "ffi")
+	if ffi_ok then
+		local cdef_ok = pcall(ffi.cdef, [[
+			typedef struct { double x, y, vx, vy; int inb; } bbopt_web_point_t;
+		]])
+		if not cdef_ok then
+			local tcheck = pcall(ffi.typeof, "bbopt_web_point_t")
+			if not tcheck then
+				ffi_ok = false
+			end
+		end
+	end
+
+	if ffi_ok then
+		local webOriginalUpdate = Web.update
+		local webOriginalDraw = Web.draw
+		local webOriginalCircleImpulse = Web.CircleImpulse
+		local webOriginalRectangleImpulse = Web.RectangleImpulse
+
+		local function clearExclude(ex)
+			if ex then
+				for k in pairs(ex) do
+					ex[k] = nil
+				end
+			else
+				return {}
+			end
+			return ex
+		end
+
+		function Web:update(dt)
+			if self.quadViz then
+				-- The fast path does not maintain self.tree; rebuild it before
+				-- handing a debug-visualisation frame back to the original code.
+				self.tree:reset()
+				for _, p in ipairs(self.points) do
+					self.tree:insert(p)
+				end
+				return webOriginalUpdate(self, dt)
+			end
+
+			local points = self.points
+			local n0 = #points
+			local pts = self._ffiPoints
+			if (not pts) or self._ffiCount ~= n0 then
+				pts = ffi.new("bbopt_web_point_t[?]", n0 > 0 and n0 or 1)
+				self._ffiPoints = pts
+				self._ffiCount = n0
+			end
+
+			local resX, resY = project.res.x, project.res.y
+			local player
+			if cs.p then
+				player = cs.p
+			end
+			local x1, y1
+			if player then
+				x1, y1 = player.x, player.y
+			else
+				x1, y1 = resX / 2, resY / 2
+			end
+
+			local dragK = 1 - math.exp(-self.dragFactor * dt)
+			local forceRange = self.forceRange
+			local forceVel = self.forceVel
+			local useForce = forceRange > 0 and forceVel ~= 0
+			local forceRangeSq = forceRange * forceRange
+			local forceScale = dt * forceVel
+			local windScale = 0.1 * dt
+			local gx = self.gravity.x * dt
+			local gy = self.gravity.y * dt
+			local outsideScale = self.outsideForceFactor * dt
+			local playerRange = self.playerForceRange
+			local playerRangeSq = playerRange * playerRange
+			local playerScale = 0.1
+			local wrapX, wrapY = self.wrap.x, self.wrap.y
+			local halfX, halfY = resX / 2, resY / 2
+			local twoPi = math.pi * 2
+			local pi = math.pi
+			local random = math.random
+			local sqrt, cos, sin, exp, atan2 = math.sqrt, math.cos, math.sin, math.exp, math.atan2
+			local floor = math.floor
+
+			-- External code/events/impulses may have changed point fields since
+			-- the previous frame; load the current Lua state into the FFI array.
+			-- inb mirrors whether the original quadtree would contain the point
+			-- (its bounds are x in [-resX,resX), y in [-resY,resY)).
+			local allIn = true
+			local negResX, negResY = -resX, -resY
+			for i = 0, n0 - 1 do
+				local v = points[i + 1]
+				local pi_ = pts + i
+				local vx0 = v.x
+				local vy0 = v.y
+				pi_.x = vx0
+				pi_.y = vy0
+				local vel = v.vel
+				pi_.vx = vel.x
+				pi_.vy = vel.y
+				if vx0 >= negResX and vx0 < resX and vy0 >= negResY and vy0 < resY then
+					pi_.inb = 1
+				else
+					pi_.inb = 0
+					allIn = false
+				end
+			end
+
+			for i = 0, n0 - 1 do
+				local v = points[i + 1]
+				local pi_ = pts + i
+				local xi, yi = pi_.x, pi_.y
+				local vx, vy = pi_.vx, pi_.vy
+
+				-- drag
+				vx = vx + (0 - vx) * dragK
+				vy = vy + (0 - vy) * dragK
+
+				-- push away from other points
+				if useForce then
+					for j = 0, n0 - 1 do
+						if j ~= i then
+							local pj = pts + j
+							if allIn or pj.inb ~= 0 then
+								local dx = pj.x - xi
+								local dy = pj.y - yi
+								local d2 = dx * dx + dy * dy
+								if d2 > 0 and d2 <= forceRangeSq then
+									local dist = sqrt(d2)
+									local t = dist / forceRange
+									if t > 1 then t = 1 end
+									local force = -(1 - t * t)
+									local k = force / dist * forceScale
+									vx = vx + dx * k
+									vy = vy + dy * k
+								end
+							end
+						end
+					end
+				end
+
+				-- random wind force
+				local windangle = random() * pi * 2
+				vx = vx + cos(windangle) * 0.1 * dt
+				vy = vy + sin(windangle) * 0.1 * dt
+
+				-- gravity
+				vx = vx + gx
+				vy = vy + gy
+
+				if xi > resX or yi > resY or xi < 0 or yi < 0 then
+					local angle = atan2(yi - halfY, xi - halfX)
+					vx = vx - cos(angle) * outsideScale
+					vy = vy - sin(angle) * outsideScale
+				end
+
+				if playerRange > 0 then
+					local dx = x1 - xi
+					local dy = y1 - yi
+					if dx * dx + dy * dy < playerRangeSq then
+						local dist = sqrt(dx * dx + dy * dy)
+						if dist == 0 then
+							vx = vx - playerScale
+						else
+							vx = vx - (dx / dist) * playerScale
+							vy = vy - (dy / dist) * playerScale
+						end
+					end
+				end
+
+				-- update position
+				xi = xi + vx * dt
+				yi = yi + vy * dt
+
+				if wrapX then
+					xi = xi % resX
+					if xi < 0 then
+						xi = xi + resX
+					end
+				end
+				if wrapY then
+					yi = yi % resY
+					if yi < 0 then
+						yi = yi + resY
+					end
+				end
+
+				pi_.x, pi_.y, pi_.vx, pi_.vy = xi, yi, vx, vy
+				pi_.inb = (xi >= negResX and xi < resX and yi >= negResY and yi < resY) and 1 or 0
+				v.x, v.y = xi, yi
+				v.vel.x, v.vel.y = vx, vy
+				v.exclude = clearExclude(v.exclude)
+			end
+
+			-- Adjust the number of points to match maxPoints
+			local count = #points
+			if count < self.maxPoints then
+				for i = count + 1, self.maxPoints do
+					local x = random() * resX
+					local y = random() * resY
+					local vel = { x = 0, y = 0 }
+					table.insert(points, Point:new(x, y, vel))
+				end
+			elseif count > self.maxPoints then
+				for i = count, self.maxPoints + 1, -1 do
+					table.remove(points, i)
+				end
+			end
+		end
+
+		function Web:draw()
+			if self.quadViz then
+				return webOriginalDraw(self)
+			end
+
+			if self.coloroverride then
+				love.graphics.setColor(self.coloroverride)
+			else
+				color(self.color)
+			end
+
+			local points = self.points
+			local n = #points
+			local circleSize = self.circleSize
+			local range = self.range
+			local drawCircles = circleSize > 0
+			local drawLines = range ~= 0
+			if not drawCircles and not drawLines then
+				return
+			end
+
+			local resX, resY = project.res.x, project.res.y
+			local negResX, negResY = -resX, -resY
+			local rangeSq = range * range
+			local lastWidth = nil
+			local sqrt, floor = math.sqrt, math.floor
+			local setLineWidth, line, circle = love.graphics.setLineWidth, love.graphics.line, love.graphics.circle
+
+			for i = 1, n do
+				local v = points[i]
+				local vx, vy = v.x, v.y
+				-- the original draws tree:getallpoints(), i.e. only points inside tree bounds
+				if vx >= negResX and vx < resX and vy >= negResY and vy < resY then
+					if drawCircles then
+						circle("fill", vx, vy, circleSize)
+					end
+					if drawLines then
+						local ex = v.exclude
+						if not ex then
+							ex = {}
+							v.exclude = ex
+						end
+						for j = 1, n do
+							local w = points[j]
+							if w ~= v and not ex[w] then
+								local wx, wy = w.x, w.y
+								if wx >= negResX and wx < resX and wy >= negResY and wy < resY then
+									local dx = vx - wx
+									local dy = vy - wy
+									local d2 = dx * dx + dy * dy
+									if d2 < rangeSq then
+										local dist = sqrt(d2)
+										local width = floor(5.0 * (1 - dist / range) + 0.5)
+										if width ~= lastWidth then
+											setLineWidth(width)
+											lastWidth = width
+										end
+										ex[w] = true
+										line(vx, vy, wx, wy)
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+
+		function Web:CircleImpulse(x, y, r, force)
+			if self.quadViz then
+				return webOriginalCircleImpulse(self, x, y, r, force)
+			end
+			local r2 = r ^ 2
+			local resX, resY = project.res.x, project.res.y
+			local negResX, negResY = -resX, -resY
+			for _, p in ipairs(self.points) do
+				local px, py = p.x, p.y
+				if px >= negResX and px < resX and py >= negResY and py < resY
+					and (px - x) ^ 2 + (py - y) ^ 2 < r2 then
+					local xvel = px - x
+					local yvel = py - y
+					local dist = math.sqrt(xvel ^ 2 + yvel ^ 2)
+					xvel = xvel / dist
+					yvel = yvel / dist
+					p.vel.x = p.vel.x + xvel * force
+					p.vel.y = p.vel.y + yvel * force
+				end
+			end
+		end
+
+		function Web:RectangleImpulse(x, y, w, h, angle, force)
+			if self.quadViz then
+				return webOriginalRectangleImpulse(self, x, y, w, h, angle, force)
+			end
+			angle = math.rad(angle)
+			local fx = math.cos(angle) * force
+			local fy = math.sin(angle) * force
+			local resX, resY = project.res.x, project.res.y
+			local negResX, negResY = -resX, -resY
+			for _, p in ipairs(self.points) do
+				local px, py = p.x, p.y
+				if px >= negResX and px < resX and py >= negResY and py < resY
+					and px > x - w and px < x + w and py > y - h and py < y + h then
+					p.vel.x = p.vel.x + fx
+					p.vel.y = p.vel.y + fy
+				end
+			end
+		end
+	end
+end
+'''

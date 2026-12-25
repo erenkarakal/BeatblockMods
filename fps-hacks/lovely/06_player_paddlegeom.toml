@@ -1,0 +1,105 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# Player paddle geometry is rebuilt every frame in Player:drawToCanvas: the
+# vertex list is reconstructed with helpers.rotate + table.insert per vertex,
+# then love.math.triangulate() runs again inside the stencil callback.
+# The polygon only depends on (paddleDistance + extend), paddleWidth, segments
+# and paddleAngle, so the flat vertex list and its triangulation are cached on
+# the paddle table and rebuilt only when one of those values changes.
+# The vertex formula keeps helpers.rotate's exact operation order so the
+# vertices stay bit-identical, and triangulate() remains inside the stencil
+# pcall so a triangulation error is contained and retried like the original.
+[[patches]]
+[patches.pattern]
+target = "obj/Player.lua"
+pattern = '''local paddleAngle = helpers.clamp(p.paddleSize,0,360) / 2
+local paddlePoly = {}
+local segments = 10 + math.max(0, math.floor((paddleAngle-90) / 5)) -- number of segments to draw the paddle with
+if paddleSegments then
+segments = paddleSegments
+end
+local function addVert(pos)
+table.insert(paddlePoly,pos[1])
+table.insert(paddlePoly,pos[2])
+end
+for i=0,segments-1 do
+addVert(helpers.rotate((self.paddleDistance + self.extend), helpers.lerp(paddleAngle, -paddleAngle, i/(segments-1))+90, 0, 0))
+end
+
+for i=0,segments-1 do
+addVert(helpers.rotate((self.paddleDistance + self.extend)+ p.paddleWidth, helpers.lerp(paddleAngle, -paddleAngle, 1-i/(segments-1))+90, 0, 0))
+end
+
+love.graphics.stencil(function()
+love.graphics.setColorMask()
+color(p.color or self.fillColor)
+pcall(function()
+--quick hack to prevent gritted crash on mac, investigate further!
+for i,v in ipairs(love.math.triangulate(paddlePoly)) do
+love.graphics.polygon('fill',v)
+end
+
+color(self.outlineColor)
+love.graphics.polygon('line',paddlePoly)
+end)
+end,'replace',3,true)'''
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+				local paddleAngle = helpers.clamp(p.paddleSize,0,360) / 2
+				local segments = 10 + math.max(0, math.floor((paddleAngle-90) / 5))
+				if paddleSegments then
+					segments = paddleSegments
+				end
+				local polyDistance = self.paddleDistance + self.extend
+				local polyWidth = p.paddleWidth
+				local paddlePoly = p._paddlePoly
+				if (not paddlePoly) or p._polyDistance ~= polyDistance or p._polyWidth ~= polyWidth
+					or p._polySegments ~= segments or p._polyAngle ~= paddleAngle then
+					paddlePoly = {}
+					local n = 0
+					-- same operation order as helpers.rotate keeps vertices bit-identical
+					for i = 0, segments - 1 do
+						local theta = (90 - (helpers.lerp(paddleAngle, -paddleAngle, i/(segments-1)) + 90)) * math.pi / 180
+						n = n + 2
+						paddlePoly[n - 1] = polyDistance * math.cos(theta) + 0
+						paddlePoly[n] = 0 - polyDistance * math.sin(theta) + 0
+					end
+					local outerDistance = polyDistance + polyWidth
+					for i = 0, segments - 1 do
+						local theta = (90 - (helpers.lerp(paddleAngle, -paddleAngle, 1-i/(segments-1)) + 90)) * math.pi / 180
+						n = n + 2
+						paddlePoly[n - 1] = outerDistance * math.cos(theta) + 0
+						paddlePoly[n] = 0 - outerDistance * math.sin(theta) + 0
+					end
+					p._paddlePoly = paddlePoly
+					p._paddleTris = nil
+					p._polyDistance = polyDistance
+					p._polyWidth = polyWidth
+					p._polySegments = segments
+					p._polyAngle = paddleAngle
+				end
+				local paddleTris = p._paddleTris
+
+				love.graphics.stencil(function()
+					love.graphics.setColorMask()
+					color(p.color or self.fillColor)
+					pcall(function()
+						--quick hack to prevent gritted crash on mac, investigate further!
+						if not paddleTris then
+							paddleTris = love.math.triangulate(paddlePoly)
+							p._paddleTris = paddleTris
+						end
+						for i,v in ipairs(paddleTris) do
+							love.graphics.polygon('fill',v)
+						end
+
+						color(self.outlineColor)
+						love.graphics.polygon('line',paddlePoly)
+					end)
+				end,'replace',3,true)
+'''

@@ -1,0 +1,54 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+[[patches]]
+[patches.module]
+source = "replay/util.lua"
+name = "bbrp.util"
+
+[[patches]]
+[patches.module]
+source = "replay/format.lua"
+name = "bbrp.format"
+
+[[patches]]
+[patches.module]
+source = "replay/ffmpeg.lua"
+name = "bbrp.ffmpeg"
+
+[[patches]]
+[patches.module]
+source = "replay/library.lua"
+name = "bbrp.library"
+
+[[patches]]
+[patches.module]
+source = "replay/recorder.lua"
+name = "bbrp.recorder"
+
+[[patches]]
+[patches.module]
+source = "replay/playback.lua"
+name = "bbrp.playback"
+
+[[patches]]
+[patches.module]
+source = "replay/audio.lua"
+name = "bbrp.audio"
+
+[[patches]]
+[patches.module]
+source = "replay/export.lua"
+name = "bbrp.export"
+
+[[patches]]
+[patches.module]
+source = "replay/exportui.lua"
+name = "bbrp.exportui"
+
+[[patches]]
+[patches.module]
+source = "replay/cursor.lua"
+name = "bbrp.cursor"

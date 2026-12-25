@@ -1,0 +1,71 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# ===========================================================================
+# Tap removal compaction
+#
+# updateTaps() collected deleted taps into toRemove, then for each removed tap
+# rescanned all of cs.taps and table.remove'd the match: O(n^2) plus shifting.
+# This replaces updateTaps() with a single stable in-place compaction pass. The
+# input/update loop, april-fools hit reset, miss callback arguments and
+# remaining tap order are unchanged. If the sort-on-demand patch is also
+# enabled, the dirty tap list is sorted once before the update loop.
+# ===========================================================================
+[[patches]]
+[patches.pattern]
+target = "obj/GameManager.lua"
+pattern = "return GameManager"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [tap removal fast path] sort taps if dirty, compact deleted taps in one pass
+function GameManager:updateTaps()
+	if cs.tapsDirty then
+		table.sort(cs.taps, function(a, b) return a.beat < b.beat end)
+		cs.tapsDirty = nil
+	end
+
+	local hitTap = false
+	local pressed, released
+
+	for i,v in ipairs(cs.taps) do
+		--This assumes that all taps are in order, which should be true? hopefully?
+		pressed, released = self:getTapInputs(v.playerId)
+		if pressed or released then
+			--print("pressed " .. v.playerId)
+		end
+		hitTap = v:update(pressed,released)
+		if hitTap then
+			break
+		end
+	end
+
+	local taps = cs.taps
+	local write = 1
+	for read = 1, #taps do
+		local v = taps[read]
+		if TheFunnyIsActivated and savedata.options.aprilFools.noCranky and savedata.costumes.currentCostume ~= "gearshift" then
+			v.hit = false
+		end
+
+		if v.delete then
+			if not v.hit then
+				self:handleMiss(v.score, nil, v.playerId)
+			end
+		else
+			taps[write] = v
+			write = write + 1
+		end
+	end
+	for i = write, #taps do
+		taps[i] = nil
+	end
+
+	if (not hitTap) and pressed then
+		--punish player for hitting when there is no tap?
+	end
+end
+'''

@@ -1,0 +1,29 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+[[patches]]
+[patches.module]
+source = "mp/protocol.lua"
+name = "bbmp.protocol"
+
+[[patches]]
+[patches.module]
+source = "mp/store.lua"
+name = "bbmp.store"
+
+[[patches]]
+[patches.module]
+source = "mp/ui.lua"
+name = "bbmp.ui"
+
+[[patches]]
+[patches.module]
+source = "mp/gameui.lua"
+name = "bbmp.gameui"
+
+[[patches]]
+[patches.module]
+source = "mp/net.lua"
+name = "bbmp.net"

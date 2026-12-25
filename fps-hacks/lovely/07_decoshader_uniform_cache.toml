@@ -1,0 +1,176 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# ===========================================================================
+# DecoShader uniform upload cache
+#
+# DecoShader:updateUniforms ran ~20 shader:hasUniform() queries and re-sent
+# frame-global uniforms (time, resolution, beat, angle, cumulativeAngle,
+# DitherPattern, canvas, frame, ecRecolor, ecDisplace, bayerMatrix) for every
+# deco sharing a DecoShader in the same frame.
+#
+# hasUniform() results are now cached per shader object in a weak-keyed table,
+# so a replaced self.shader or a different shaderOverride gets its own cache.
+# Frame globals are sent at most once per frame per shader object, keyed by a
+# token bumped in DecoShader:update. DecoCorruptShader overrides update without
+# calling DecoShader.update, so the cache entry also remembers the last sent
+# time/beat/angle/cumulativeAngle values and re-sends when any of them differ.
+# The first call for a shader object always uploads.
+#
+# Per-object uniforms (drawScale when playerVariables, uvx, uvy, x, y, sx,
+# sy, ox, oy, kx, ky) and the self.uniforms table are still sent every call.
+# Calls resolved through shaderOverride while self.shader is nil (e.g. Player
+# costume shaders, called on the DecoShader class table) always send globals
+# and keep the original skip of the self.uniforms loop.
+# ===========================================================================
+[[patches]]
+[patches.pattern]
+target = "obj/deco/DecoShader.lua"
+pattern = "return DecoShader"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [decoshader uniform cache] cache hasUniform per shader object, upload frame globals once per frame per shader
+local dsUniformFrame = 0
+local dsHasUniformCache = setmetatable({}, { __mode = "k" })
+local dsGlobalState = setmetatable({}, { __mode = "k" })
+
+local function dsHasUniform(cache, shader, name)
+	local present = cache[name]
+	if present == nil then
+		present = shader:hasUniform(name) and true or false
+		cache[name] = present
+	end
+	return present
+end
+
+function DecoShader:update(dt)
+	self.time = self.time + dt*cs.rateMod
+	dsUniformFrame = dsUniformFrame + 1
+end
+
+function DecoShader:updateUniforms(deco,shaderOverride,playerVariables,time)
+	local shader = self.shader or shaderOverride
+	if not shader then
+		return
+	end
+
+	local hasCache = dsHasUniformCache[shader]
+	if not hasCache then
+		hasCache = {}
+		dsHasUniformCache[shader] = hasCache
+	end
+
+	if playerVariables then
+		if dsHasUniform(hasCache, shader, "drawScale") then
+			shader:send("drawScale", deco.drawScale or 1)
+		end
+	end
+
+	local uniformTime = self.time or time
+	local cacheGlobals = self.shader ~= nil and self.time ~= nil and cs.cBeat ~= nil and cs.cBeat ~= false
+	local curAngle = cs.p and cs.p.angle
+	local curCumulativeAngle = cs.p and cs.p.cumulativeAngle
+	local state = nil
+	if cacheGlobals then
+		state = dsGlobalState[shader]
+	end
+	local globalsCurrent = state ~= nil
+		and state.frame == dsUniformFrame
+		and state.time == uniformTime
+		and state.beat == cs.cBeat
+		and state.angle == curAngle
+		and state.cumulativeAngle == curCumulativeAngle
+
+	if not globalsCurrent then
+		if cacheGlobals then
+			if not state then
+				state = {}
+				dsGlobalState[shader] = state
+			end
+			state.frame = dsUniformFrame
+			state.time = uniformTime
+			state.beat = cs.cBeat
+			state.angle = curAngle
+			state.cumulativeAngle = curCumulativeAngle
+		end
+
+		if dsHasUniform(hasCache, shader, "time") then
+			shader:send("time", uniformTime)
+		end
+		if dsHasUniform(hasCache, shader, "resolution") then
+			shader:send("resolution", { project.res.x, project.res.y })
+		end
+		if dsHasUniform(hasCache, shader, "beat") then
+			shader:send("beat", cs.cBeat or time)
+		end
+		if dsHasUniform(hasCache, shader, "angle") then
+			shader:send("angle", cs.p.angle)
+		end
+		if dsHasUniform(hasCache, shader, "cumulativeAngle") then
+			shader:send("cumulativeAngle", cs.p.cumulativeAngle)
+		end
+		if dsHasUniform(hasCache, shader, "DitherPattern") then
+			shader:send("DitherPattern", shaders.image.bayer4)
+		end
+		if dsHasUniform(hasCache, shader, "canvas") then
+			shader:send("canvas", cs.canv)
+		end
+		if dsHasUniform(hasCache, shader, "frame") then
+			shader:send("frame", cs.gm.lastFrame)
+		end
+		if dsHasUniform(hasCache, shader, "ecRecolor") then
+			shader:send("ecRecolor", cs.vfx.effectCanvas.recolor)
+		end
+		if dsHasUniform(hasCache, shader, "ecDisplace") then
+			shader:send("ecDisplace", cs.vfx.effectCanvas.displace)
+		end
+		if dsHasUniform(hasCache, shader, "bayerMatrix") then
+			shader:send("bayerMatrix", shaders.image.bayer4)
+		end
+	end
+
+	if dsHasUniform(hasCache, shader, "uvx") then
+		shader:send("uvx", deco.uvx or 0)
+	end
+	if dsHasUniform(hasCache, shader, "uvy") then
+		shader:send("uvy", deco.uvy or 0)
+	end
+
+	if dsHasUniform(hasCache, shader, "x") then
+		shader:send("x", deco.x)
+	end
+	if dsHasUniform(hasCache, shader, "y") then
+		shader:send("y", deco.y)
+	end
+	if dsHasUniform(hasCache, shader, "sx") then
+		shader:send("sx", deco.sx)
+	end
+	if dsHasUniform(hasCache, shader, "sy") then
+		shader:send("sy", deco.sy)
+	end
+	if dsHasUniform(hasCache, shader, "ox") then
+		shader:send("ox", deco.ox)
+	end
+	if dsHasUniform(hasCache, shader, "oy") then
+		shader:send("oy", deco.oy)
+	end
+	if dsHasUniform(hasCache, shader, "kx") then
+		shader:send("kx", deco.kx)
+	end
+	if dsHasUniform(hasCache, shader, "ky") then
+		shader:send("ky", deco.ky)
+	end
+
+	if not shaderOverride then
+		for k,v in pairs(self.uniforms) do
+			if dsHasUniform(hasCache, self.shader, k) then
+				self.shader:send(k, v)
+			end
+		end
+	end
+end
+'''

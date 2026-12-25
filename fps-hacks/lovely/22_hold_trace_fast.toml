@@ -1,0 +1,355 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 2
+
+# ===========================================================================
+# Hold / Trace / MineHold draw fast path
+#
+# 1. Hold:getPoints (also used by Trace/MineHold): keeps the reusable polyline
+#    and adds inlined getVFXAngle math with per-call hoisted angle-twist /
+#    rotation / active-state constants, plus skips darkness.addLight calls
+#    unless the darkness effect is actually enabled. Geometry, easing, culling
+#    and light positions are unchanged.
+# 2. Hold:draw: squared 600-unit cull distance (no temporary coordinate tables
+#    or sqrt), local line-width caching, and inline wbRecolor calls instead of
+#    allocating a closure per hold each frame.
+# 3. Hold:drawSprites: same sprite/particle draws, only calling darkness.addLight
+#    when darkness is enabled and hoisting player lookups.
+# 4. Trace:draw: same squared cull check and inlined wbRecolor closure.
+#
+# This file is self-contained: if 05_hold_getpoints is disabled, the complete
+# fast getPoints implementation is still provided here.
+# ===========================================================================
+[[patches]]
+[patches.pattern]
+target = "obj/notes/Hold.lua"
+pattern = "return Hold"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [hold draw fast path] inlined getVFXAngle + darkness guard + reusable polyline
+function Hold:getPoints(completion, addLights)
+	local ox, oy = self.ox, self.oy
+	local dx, dy = self.x - ox, self.y - oy
+	local len1 = math.sqrt(dx * dx + dy * dy)
+	dx, dy = self.x2 - ox, self.y2 - oy
+	local len2 = math.sqrt(dx * dx + dy * dy)
+
+	local points = self._holdPoints
+	if not points then
+		points = {}
+		self._holdPoints = points
+	end
+	local oldCount = #points
+	local pointCount = 0
+
+	local segments = self.segments
+	if segments == nil then
+		segments = math.floor(math.abs(self.drawAngle2 - self.drawAngle) + 12)
+	end
+	local limit = math.floor(cs.vfx.holdSegmentLimit)
+	if limit >= 1 and limit < segments then
+		segments = limit
+	end
+
+	local startingPoint = self.angle
+	if completion ~= 0 then
+		startingPoint = self.endAngle
+	end
+	local endPoint = self.angle2 + self.tesAngle
+	local easeFn = (self.holdEase and flux.easing[self.holdEase]) or flux.easing.linear
+	local beatOffset = self.hb - cs.cBeat
+	local duration = self.duration
+	local vfx = cs.vfx
+	local culling = vfx.holdCulling
+	local cullLimit = vfx.holdDistanceLimit
+	local cullExtend = vfx.holdCullExtend
+	local darkness = nil
+	if addLights and vfx and vfx.darkness.enabled then
+		darkness = vfx.darkness
+	end
+
+	local twist = vfx.angleTwist
+	local twistOffset = twist.offset + self.angleTwistRandom * twist.randomMult
+	local twistDistance = twist.distance
+	local twistEase = flux.easing[twist.ease] or flux.easing.linear
+	local useTwist = twistOffset ~= 0
+	local objectRotation = cs.objectRotation
+	local active = (self.hb - cs.cBeat) <= 0
+	local esAngle = self.esAngle
+
+	local mineStripe = self.mineStripe
+	local cutMine = completion > 0
+	local oneMinusCompletion = 1 - completion
+	local lenDelta = len2 - len1
+	local needsCut = false
+	local cos, sin, rad = math.cos, math.sin, math.rad
+	local easeStart = startingPoint
+	local easeDelta = endPoint - startingPoint
+
+	for i = 0, segments do
+		local t = i / segments
+		local angle_t = t * oneMinusCompletion + completion
+		local nextAngle = easeStart + easeDelta * easeFn(angle_t)
+
+		if useTwist then
+			local distance = beatOffset + angle_t * duration
+			if distance < 0 then distance = 0 end
+			local progress = distance / twistDistance
+			if twistDistance == 0 or progress ~= progress then
+				progress = 0
+			end
+			nextAngle = nextAngle + ((nextAngle + twistOffset) - nextAngle) * twistEase(progress)
+		end
+		nextAngle = nextAngle + objectRotation
+		if not active then
+			nextAngle = nextAngle + esAngle
+		end
+		nextAngle = rad(nextAngle - 90)
+
+		local nextDistance = len1 + lenDelta * t
+		if culling and nextDistance > cullLimit and pointCount >= 4 then
+			if cullExtend then
+				pointCount = pointCount + 2
+				points[pointCount - 1] = cos(nextAngle) * len2 + ox
+				points[pointCount] = sin(nextAngle) * len2 + oy
+			end
+			needsCut = true
+			break
+		end
+
+		if i == 0 and mineStripe and cutMine then
+			points[1] = cos(nextAngle) * (nextDistance - 2.5) + ox
+			points[2] = sin(nextAngle) * (nextDistance - 2.5) + oy
+			pointCount = 2
+		end
+
+		local px = cos(nextAngle) * nextDistance + ox
+		local py = sin(nextAngle) * nextDistance + oy
+		pointCount = pointCount + 2
+		points[pointCount - 1] = px
+		points[pointCount] = py
+
+		if darkness then
+			darkness.addLight(px, py)
+		end
+	end
+
+	for k = pointCount + 1, oldCount do
+		points[k] = nil
+	end
+	return points, needsCut
+end
+
+-- [hold draw fast path] darkness-guarded sprite draws
+function Hold:drawSprites(completion, xScale, yScale, xSkew, ySkew)
+	local vfx = cs.vfx
+	local addLight = vfx and vfx.darkness.enabled
+	if completion < 1 then
+		if (not self.mineStripe) or (completion <= 0) then
+			self:drawSprite(self.spr, self.x, self.y, math.rad(vfx.noteRotate), xScale, yScale, xSkew, ySkew)
+			if addLight then
+				vfx.darkness.addLight(self.x, self.y)
+			end
+		end
+		if not exitedEarly then
+			self:drawSprite(self.spr, self.x2, self.y2, math.rad(vfx.noteRotate), xScale, yScale, xSkew, ySkew)
+			if addLight then
+				vfx.darkness.addLight(self.x2, self.y2)
+			end
+		end
+	end
+
+	if self.mineStripe and (not cs.editMode) and self.particleSys and vfx.noteParticles.mineHold then
+		local player = PlayerData.players[self.playerId].p
+		if self.mineStripe and (not cs.editMode) then
+			love.graphics.draw(self.particleSys, player.x, player.y, self.twistFactor)
+			if completion >= 1 then
+				self:makeParticles(true)
+			end
+		else
+			love.graphics.draw(self.particleSys, player.x, player.y)
+			if completion >= 1 then
+				self:makeParticles(true)
+			end
+		end
+	end
+
+	if self.mineStripe and (not cs.editMode) then
+		local player = PlayerData.players[self.playerId].p
+		love.graphics.draw(self.particle2Sys, player.x, player.y, self.twistFactor)
+	end
+end
+
+-- [hold draw fast path] squared cull, inline wbRecolor (no closure), cached widths
+function Hold:draw(completion)
+	if cs.vfx.holdCulling then
+		local cdx = self.x - project.res.cx
+		local cdy = self.y - project.res.cy
+		if cdx * cdx + cdy * cdy > 360000 then
+			return
+		end
+	end
+
+	prof.push('hold draw')
+	if self.missed then
+		if cs.outline then
+			Outline.startOutline()
+		else
+			setDither(1)
+		end
+	end
+	local cBeat = cs.cBeat
+	if completion == nil then
+		local value = (cBeat - self.hb) / self.duration
+		if value < 0 then value = 0 elseif value > 1 then value = 1 end
+		completion = value
+	end
+
+	if self.duration == 0 then
+		completion = 0
+		if cBeat >= self.hb then
+			completion = 1
+		end
+	end
+
+	local points, exitedEarly = self:getPoints(completion, true)
+
+	if self.mineStripe and completion > 0 and ((completion < 1) or ((self.duration == 0) and (not self.mineholdParticleSpawned))) and (not cs.editMode) and (#points > 5) then
+		self:updateParticles(points[5], points[6], completion)
+		if (not self.startParticleCreated) and cs.vfx.noteParticles.mineHoldEnd then
+			if self.duration == 0 then
+				em.init("MineExplosion", {x = self.lastX, y = self.lastY, name = self.name, c0 = self.c0, c1 = self.c1, playerId = self.playerId or nil})
+			else
+				em.init("MineExplosion", {x = self.x, y = self.y, name = self.name, c0 = self.c0, c1 = self.c1, playerId = self.playerId or nil})
+			end
+			self.startParticleCreated = true
+		end
+	end
+
+	if self.mineStripe then
+		self.lastX = self.x
+		self.lastY = self.y
+	end
+
+	if #points >= 4 and completion < 1 then
+		local vfx = cs.vfx
+		local width = (cs.noteRadius + cs.additionalHoldWidth) * 2
+		local line = love.graphics.line
+		local setLineWidth = love.graphics.setLineWidth
+		self:setColor(1)
+		setLineWidth(width)
+		line(points)
+		self:setColor(self.bodyColor)
+		setLineWidth(width - 4)
+		line(points)
+		if self.mineStripe then
+			self:setColor(1)
+			setLineWidth(width - 6)
+			line(points)
+			self:setColor(0)
+		end
+	elseif #points < 4 then
+		error('not enough points!')
+	end
+
+	local vfx = cs.vfx
+	local xScale = vfx.noteXScale or 1
+	local yScale = vfx.noteYScale or 1
+	local xSkew = vfx.noteXSkew or 0
+	local ySkew = vfx.noteYSkew or 0
+
+	if self.tap and completion == 0 then
+		self:drawTap(self.x, self.y, self.hb - cBeat, xScale, yScale, xSkew, ySkew)
+	end
+	if self.endTap and not exitedEarly then
+		self:drawTap(self.x2, self.y2, (self.hb + self.duration) - cBeat, xScale, yScale, xSkew, ySkew)
+	end
+	color()
+	local c0 = self.c0 or cs.vfx.noteColors[self.name][1]
+	local c1 = self.c1 or cs.vfx.noteColors[self.name][2]
+	wbRecolor(c0, c1)
+	self:drawSprites(completion, xScale, yScale, xSkew, ySkew)
+	wbRecolor()
+
+	if self.missed then
+		if cs.outline then
+			Outline.stopOutline(cs.outline, self.missed and 1 or nil)
+		else
+			setDither()
+		end
+	end
+	prof.pop('hold draw')
+end
+'''
+
+[[patches]]
+[patches.pattern]
+target = "obj/notes/Trace.lua"
+pattern = "return Trace"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [trace draw fast path] squared cull + inline wbRecolor (no closure)
+function Trace:draw(completion)
+	if cs.vfx.holdCulling then
+		local cdx = self.x - project.res.cx
+		local cdy = self.y - project.res.cy
+		if cdx * cdx + cdy * cdy > 360000 then
+			return
+		end
+	end
+
+	prof.push('trace draw')
+	local cBeat = cs.cBeat
+	if completion == nil then
+		local value = (cBeat - self.hb) / self.duration
+		if value < 0 then value = 0 elseif value > 1 then value = 1 end
+		completion = value
+	end
+
+	local points, exitedEarly = self:getPoints(completion, false)
+
+	if self.doDithering then
+		setDither(1)
+	end
+	if #points >= 4 and completion < 1 then
+		self:setColor(1)
+		love.graphics.setLineWidth(cs.noteRadius / 2)
+		love.graphics.line(points)
+	elseif #points < 4 then
+		error('not enough points!')
+	end
+
+	local vfx = cs.vfx
+	local xScale = vfx.noteXScale or 1
+	local yScale = vfx.noteYScale or 1
+	local xSkew = vfx.noteXSkew or 0
+	local ySkew = vfx.noteYSkew or 0
+
+	color()
+	if cs.editMode then
+		setDither()
+	end
+	local c0 = self.c0 or vfx.noteColors[self.name][1]
+	local c1 = self.c1 or vfx.noteColors[self.name][2]
+	wbRecolor(c0, c1)
+	if completion < 1 then
+		if completion <= 0 then
+			self:drawSprite(self.spr, self.x, self.y, 0, xScale, yScale, xSkew, ySkew)
+		end
+		if not exitedEarly then
+			self:drawSprite(self.spr, self.x2, self.y2, 0, xScale, yScale, xSkew, ySkew)
+		end
+	end
+	wbRecolor()
+
+	if self.doDithering then
+		setDither()
+	end
+	prof.pop('trace draw')
+end
+'''

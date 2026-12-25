@@ -1,0 +1,42 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# Song Select Reimagined folds Custom Levels, Steam Workshop and Marathon into Freeplay.
+# Filter the menu entries right before the initial selection is restored, after every
+# other mod's addOption patches (BBP, Replay, Multiplayer) have already run.
+[[patches]]
+[patches.pattern]
+target = "states/Menu.lua"
+pattern = "self.mainMenu:setSelection(_G['mainMenuSelection'] or 1)"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+do
+	local menu = self.mainMenu
+	local removedNames = {
+		[loc.get('customs')] = true,
+		[loc.get('customsWorkshop')] = true,
+		[loc.get('marathon')] = true,
+	}
+	local filteredOptions = {}
+	local filteredIcons = {}
+	for i, option in ipairs(menu.options.main) do
+		if not removedNames[option.text] then
+			table.insert(filteredOptions, option)
+			if menu.icons and menu.icons.main and menu.icons.main[i] then
+				table.insert(filteredIcons, menu.icons.main[i])
+			end
+		end
+	end
+	menu.options.main = filteredOptions
+	if menu.icons and menu.icons.main then
+		menu.icons.main = filteredIcons
+	end
+	if _G['mainMenuSelection'] then
+		_G['mainMenuSelection'] = math.max(1, math.min(#filteredOptions, _G['mainMenuSelection']))
+	end
+end
+'''

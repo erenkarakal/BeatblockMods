@@ -1,0 +1,76 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# Replaces the per-frame full scan of cs.playEvents in GameManager:update with a
+# table.sort'ed index (by time, then original array index for stable ties) and
+# two forward cursors: onOffset advances to cBeat + (offset or 0), onBeat only
+# to cBeat. checkEvent still enforces play flags and its own due-time checks.
+# The index is rebuilt if cs.playEvents identity or length changes (resetLevel,
+# tags, ReactiveListener, cheatyTraceThing, multiPulse, resume playSound cues)
+# or if cBeat moves backwards (pause/resume rewind, loops/seeks).
+[[patches]]
+[patches.pattern]
+target = "obj/GameManager.lua"
+pattern = '''for i,v in ipairs(cs.playEvents) do -- onOffset + onBeat pass
+self:checkEvent(v,'onOffset')
+self:checkEvent(v,'onBeat')
+end'''
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+	local cache = self.optEventCursorCache
+	if not cache then
+		cache = {}
+		self.optEventCursorCache = cache
+	end
+	local events = cs.playEvents
+	local n = #events
+	local beat = cs.cBeat
+	local index = cache.index
+	if (not index) or cache.events ~= events or cache.count ~= n then
+		index = {}
+		for i = 1, n do
+			index[i] = i
+		end
+		table.sort(index, function(a, b)
+			local ta, tb = events[a].time, events[b].time
+			if ta == tb then
+				return a < b
+			end
+			return ta < tb
+		end)
+		cache.index = index
+		cache.events = events
+		cache.count = n
+		cache.offsetCursor = 1
+		cache.beatCursor = 1
+	elseif cache.beat and beat < cache.beat then
+		cache.offsetCursor = 1
+		cache.beatCursor = 1
+	end
+	local offsetHorizon = beat + (cs.offset or 0)
+	local cursor = cache.offsetCursor
+	while cursor <= n do
+		local v = events[index[cursor]]
+		if v.time > offsetHorizon then
+			break
+		end
+		self:checkEvent(v, 'onOffset')
+		cursor = cursor + 1
+	end
+	cache.offsetCursor = cursor
+	cursor = cache.beatCursor
+	while cursor <= n do
+		local v = events[index[cursor]]
+		if v.time > beat then
+			break
+		end
+		self:checkEvent(v, 'onBeat')
+		cursor = cursor + 1
+	end
+	cache.beatCursor = cursor
+	cache.beat = beat
+'''

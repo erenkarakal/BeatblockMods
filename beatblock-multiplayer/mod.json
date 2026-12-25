@@ -1,0 +1,11 @@
+{
+	"id": "beatblock-multiplayer",
+	"name": "Beatblock Multiplayer",
+	"author": "karakulak",
+	"description": "Crank it with your friends.",
+	"version": "1.2.1",
+	"config": {
+		"defaultName": "",
+		"defaultServer": "bb.karak.al"
+	}
+}

@@ -1,0 +1,138 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# shuv.updatepal ran RGB->HSL->RGB for all 8 palette entries, allocated ~24
+# tables and uploaded 32 floats plus showBadColors to palshader every frame.
+# Its result only depends on:
+#   - shuv.pal[c].r/g/b for c = 0..7
+#   - shuv.flashStrength and (only when flashStrength ~= 0) flashColor r/g/b
+#   - savedata.options.accessibility.saturation (or 100)
+#   - savedata.options.accessibility.strainReduction (or 0)
+#   - shuv.hueShift
+#   - shuv.invertColors
+#   - shuv.showBadColors
+# Cache those inputs and skip recompute/upload when none changed.
+#
+# updatepal's original behavior is preserved: it runs unconditionally (also
+# when shuv.usePalette is false; usePalette only picks the shader in finish).
+# It also applies invertColors, which the old optimize mod forgot.
+#
+# shuv.drawWithPalette uploads a temporary palette directly to palshader and
+# relies on the next updatepal to restore shuv's palette, so it invalidates the
+# cache before delegating to the original.
+[[patches]]
+[patches.pattern]
+target = "lib/shuv.lua"
+pattern = "return shuv"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [shuv fast path] rebuild the palette uniforms only when an input changed
+local shuvPalCache = { valid = false, cols = {} }
+local shuvOrigDrawWithPalette = shuv.drawWithPalette
+
+function shuv.drawWithPalette(...)
+	shuvPalCache.valid = false
+	return shuvOrigDrawWithPalette(...)
+end
+
+function shuv.updatepal()
+	local pal = shuv.pal
+	local flash = shuv.flashStrength
+	local flashCol = shuv.flashColor
+	local invert = shuv.invertColors
+	local sat = savedata.options.accessibility.saturation or 100
+	local strain = savedata.options.accessibility.strainReduction or 0
+	local hue = shuv.hueShift
+	local bad = shuv.showBadColors
+
+	local cache = shuvPalCache
+	local same = cache.valid
+	if same then
+		if flash ~= cache.flash or invert ~= cache.invert or sat ~= cache.sat or strain ~= cache.strain
+			or hue ~= cache.hue or bad ~= cache.bad
+			or (flash ~= 0 and (flashCol.r ~= cache.fr or flashCol.g ~= cache.fg or flashCol.b ~= cache.fb)) then
+			same = false
+		end
+	end
+	if same then
+		local cols = cache.cols
+		for c = 0, 7 do
+			local col = pal[c]
+			local prev = cols[c]
+			if col.r ~= prev[1] or col.g ~= prev[2] or col.b ~= prev[3] then
+				same = false
+				break
+			end
+		end
+	end
+	if same then
+		return
+	end
+
+	local newpal = {}
+	local cols = {}
+	for c = 0, 7 do
+		local col = pal[c]
+		local coltable = {}
+
+		local r, g, b = col.r / 255, col.g / 255, col.b / 255
+		if flash ~= 0 then
+			r = helpers.lerp(r, flashCol.r / 255, flash)
+			g = helpers.lerp(g, flashCol.g / 255, flash)
+			b = helpers.lerp(b, flashCol.b / 255, flash)
+		end
+
+		local colHSL = helpers.RGBtoHSL(r, g, b)
+
+		colHSL.s = colHSL.s * (sat / 100)
+		colHSL.h = (math.fmod(((colHSL.h * 100) + hue), 100)) / 100
+
+		local newCol = helpers.HSLtoRGB(colHSL.h, colHSL.s, colHSL.v)
+
+		if invert then
+			newCol.r = 1 - newCol.r
+			newCol.g = 1 - newCol.g
+			newCol.b = 1 - newCol.b
+		end
+
+		local eyeStrainFactor = strain / 300
+
+		newCol.r = newCol.r * (1 - eyeStrainFactor)
+		newCol.g = newCol.g * (1 - eyeStrainFactor)
+		newCol.b = newCol.b * (1 - (2 * eyeStrainFactor))
+
+		table.insert(coltable, newCol.r)
+		table.insert(coltable, newCol.g)
+		table.insert(coltable, newCol.b)
+		table.insert(coltable, 1)
+
+		table.insert(newpal, coltable)
+		cols[c] = { col.r, col.g, col.b }
+	end
+
+	shaders.palshader:send('newcolors', unpack(newpal))
+	if bad then
+		shaders.palshader:send('showBadColors', 1)
+	else
+		shaders.palshader:send('showBadColors', 0)
+	end
+
+	cache.cols = cols
+	cache.valid = true
+	cache.flash = flash
+	cache.invert = invert
+	cache.sat = sat
+	cache.strain = strain
+	cache.hue = hue
+	cache.bad = bad
+	if flash ~= 0 then
+		cache.fr = flashCol.r
+		cache.fg = flashCol.g
+		cache.fb = flashCol.b
+	end
+end
+'''

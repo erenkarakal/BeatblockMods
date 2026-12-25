@@ -1,0 +1,126 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# ===========================================================================
+# ShapeDeco: cached unit geometry + reusable vertex buffer
+#
+# ShapeDeco:drawSprite rebuilt its polygon every frame with helpers.rotate /
+# rotatePoint (tables + atan2/sqrt per vertex) and two closures, and appended
+# vertices with table.insert. Cache the unit polygon on the instance keyed by
+# (sideCount, star, starDepth), transform it with one cos/sin rotation per
+# frame into a reusable flat vertex buffer, and inline the polygon calls.
+# The resulting coordinates are mathematically identical (rotation by self.r
+# around the origin after the same ox/oy/size scale), with only float roundoff
+# differences from the polar round-trip. Stencil/hollow logic, triangulated
+# star fill, colours and profile labels are unchanged.
+# ===========================================================================
+[[patches]]
+[patches.pattern]
+target = "obj/deco/ShapeDeco.lua"
+pattern = "return ShapeDeco"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [ShapeDeco fast path] cached unit geometry + reusable vertex buffer
+function ShapeDeco:drawSprite()
+	if self.starDepth < 0.01 then
+		return
+	end
+
+	local sizeX = self.sizeX * self.sx
+	local sizeY = self.sizeY * self.sy
+
+	prof.push('ShapeDeco drawSprite')
+
+	local ux, uy = self._shapeUX, self._shapeUY
+	if (not ux) or self._shapeSide ~= self.sideCount or self._shapeStar ~= self.star
+		or self._shapeStarDepth ~= self.starDepth then
+		ux, uy = {}, {}
+		local n = 0
+		local side = self.sideCount
+		local halfSqrt2 = math.sqrt(2) / 2
+		local depth = self.starDepth * halfSqrt2
+		for i = 1, side do
+			local p = helpers.rotate(halfSqrt2, 180 + 360 * (i + 0.5) / side, 0, 0)
+			n = n + 1
+			ux[n] = p[1]
+			uy[n] = p[2]
+			if self.star then
+				local q = helpers.rotate(depth, 180 + 360 * (i + 1) / side, 0, 0)
+				n = n + 1
+				ux[n] = q[1]
+				uy[n] = q[2]
+			end
+		end
+		self._shapeUX, self._shapeUY, self._shapeN = ux, uy, n
+		self._shapeSide, self._shapeStar, self._shapeStarDepth = side, self.star, self.starDepth
+		self._shapeVerts = nil
+	end
+
+	local n = self._shapeN
+	local vertices = self._shapeVerts
+	if not vertices then
+		vertices = {}
+		self._shapeVerts = vertices
+	end
+	local oldLen = #vertices
+
+	local ox, oy, cx, cy = self.ox, self.oy, self.x, self.y
+	local rad = math.rad(self.r)
+	local cosr, sinr = math.cos(rad), math.sin(rad)
+	local idx = 0
+	for i = 1, n do
+		local px = (ux[i] - ox) * sizeX
+		local py = (uy[i] - oy) * sizeY
+		idx = idx + 2
+		vertices[idx - 1] = cx + px * cosr - py * sinr
+		vertices[idx] = cy + px * sinr + py * cosr
+	end
+	for i = idx + 1, oldLen do
+		vertices[i] = nil
+	end
+
+	local mode = "fill"
+	if self.hollow then
+		mode = "line"
+	end
+
+	local hollow = self.hollow
+	local prevcanvas
+	if hollow then
+		prevcanvas = love.graphics.getCanvas()
+		love.graphics.setCanvas{ShapeDeco.static.canvas, stencil=true}
+		love.graphics.clear()
+		love.graphics.stencil(function()
+			love.graphics.polygon("fill", vertices)
+		end, "replace", 1)
+		love.graphics.setStencilTest("equal", 1)
+		love.graphics.setLineWidth(2 * self.lineThickness)
+		love.graphics.setLineStyle("rough")
+		love.graphics.setLineJoin("miter")
+	end
+
+	color(self.colour, self.ditherpercent)
+
+	if self.star and mode == "fill" then
+		local triangles = love.math.triangulate(vertices)
+		for i = 1, #triangles do
+			love.graphics.polygon("fill", triangles[i])
+		end
+	else
+		love.graphics.polygon(mode, vertices)
+	end
+	color()
+
+	if hollow then
+		love.graphics.setStencilTest()
+		love.graphics.setCanvas(prevcanvas)
+		love.graphics.draw(ShapeDeco.static.canvas)
+	end
+
+	prof.pop('ShapeDeco drawSprite')
+end
+'''

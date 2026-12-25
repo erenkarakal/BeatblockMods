@@ -1,0 +1,94 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# ===========================================================================
+# Deco3D single matrix build + Camera3D canvas table reuse
+#
+# Deco3D:draw created a fresh postRot table and called setTranslation,
+# setRotation and setScale, each of which runs updateMatrix() (trig + 4x4
+# multiply + two matrix allocations). It now writes the same model fields
+# directly and calls updateMatrix() once, reusing its postRot table.
+# Camera3D:draw reuses one {canvas, depth=true} table per camera instead of
+# allocating one every frame.
+# ===========================================================================
+[[patches]]
+[patches.pattern]
+target = "obj/deco/Deco3D.lua"
+pattern = "return Deco3D"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [Deco3D fast path] write model transform fields then update the matrix once
+function Deco3D:draw()
+	if self.hide or (not self.hasMoved) then return end
+	prof.push("Deco3D draw")
+
+	local m = self.m
+	local postRot = self._postRot
+	if not postRot then
+		postRot = {}
+		self._postRot = postRot
+	end
+	postRot[1] = math.rad(self.prx)
+	postRot[2] = math.rad(self.pry)
+	postRot[3] = math.rad(self.prz)
+	m.postRot = postRot
+
+	local t, r, s = m.translation, m.rotation, m.scale
+	if t and r and s then
+		t[1], t[2], t[3] = self.x, self.y, self.z
+		r[1] = math.rad(self.rx)
+		r[2] = math.rad(self.ry)
+		r[3] = math.rad(self.rz)
+		r[4] = nil
+		s[1] = self.sx
+		s[2] = self.sy or self.sx
+		s[3] = self.sz or self.sx
+		m:updateMatrix()
+	else
+		m:setTranslation(self.x, self.y, self.z)
+		m:setRotation(math.rad(self.rx), math.rad(self.ry), math.rad(self.rz))
+		m:setScale(self.sx, self.sy, self.sz)
+	end
+
+	local shader = nil
+	if self.shader and self.shader ~= '' then
+		if not cs.vfx.decoShaders[self.shader] then
+			cs:playbackError("Deco shader not found: " .. self.shader)
+			return true
+		end
+		cs.vfx.decoShaders[self.shader]:updateUniforms(self)
+		shader = cs.vfx.decoShaders[self.shader].shader
+	end
+
+	local oldCullMode = love.graphics.getMeshCullMode()
+	love.graphics.setMeshCullMode(self.cullMode)
+	self.m:draw(shader)
+	love.graphics.setMeshCullMode(oldCullMode)
+
+	prof.pop("Deco3D draw")
+end
+'''
+
+[[patches]]
+[patches.pattern]
+target = "obj/deco/Camera3D.lua"
+pattern = '''local cCanvas = love.graphics.getCanvas()
+love.graphics.setCanvas({cCanvas, depth = true})'''
+position = "at"
+match_indent = true
+times = 1
+payload = '''
+	local cCanvas = love.graphics.getCanvas()
+	local canvasTable = self._canvasTable
+	if not canvasTable then
+		canvasTable = {}
+		self._canvasTable = canvasTable
+	end
+	canvasTable[1] = cCanvas
+	canvasTable.depth = true
+	love.graphics.setCanvas(canvasTable)
+'''

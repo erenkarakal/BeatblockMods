@@ -1,0 +1,8 @@
+{
+	"id": "fps-hacks",
+	"name": "FPS Hacks",
+	"author": "karakulak",
+	"description": "fps += 200",
+	"version": "5.0.0",
+	"config": {}
+}

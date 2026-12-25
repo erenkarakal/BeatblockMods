@@ -1,0 +1,94 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# ===========================================================================
+# Waveform: reuse the line vertex table
+#
+# Waveform:draw allocated a fresh `lines` table every frame and grew it with two
+# table.insert calls per audio sample (~880 inserts/frame per waveform in
+# lonely). The vertex table is now kept on the instance and written by index,
+# with the stale tail truncated to nil. Sampling, spacing, fade width, channel
+# sign, axis handling, canvas render and final draw are unchanged.
+# ===========================================================================
+[[patches]]
+[patches.pattern]
+target = "obj/level/lonely/Waveform.lua"
+pattern = "return Waveform"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [Waveform fast path] reusable line vertex buffer
+function Waveform:draw()
+	if not self.audiosource then
+		return
+	end
+	if not self.soundData then
+		return
+	end
+	if self.firstupdate then
+		return
+	end
+
+	self:getNewPoints()
+
+	local pts = self.pointstoshow
+	local n = #pts
+	if n < 2 then
+		return
+	end
+
+	local axisX = self.axis == "x"
+	local distanceStep
+	if axisX then
+		distanceStep = project.res.x / (n - 1)
+	else
+		distanceStep = project.res.y / (n - 1)
+	end
+
+	local lines = self._lines
+	if not lines then
+		lines = {}
+		self._lines = lines
+	end
+	local oldLen = #lines
+	local idx = 0
+	local halfY = project.res.y / 2
+	local negate = self.channel == 2
+	for i = 1, n do
+		local frac = i / n
+		local width = 50 * (2 * frac * (1 - frac))
+		if negate then
+			width = -width
+		end
+		local x, y
+		if axisX then
+			x = (i - 1) * distanceStep
+			y = halfY + pts[i] * width
+		else
+			x = pts[i] * width
+			y = halfY + (i - 1) * distanceStep
+		end
+		idx = idx + 2
+		lines[idx - 1] = x
+		lines[idx] = y
+	end
+	for i = idx + 1, oldLen do
+		lines[i] = nil
+	end
+	if idx < 4 then
+		return
+	end
+
+	local prevcanvas = love.graphics.getCanvas()
+	love.graphics.setCanvas(self.canvas)
+	love.graphics.clear()
+	color(self.color)
+	love.graphics.setLineWidth(2)
+	love.graphics.line(lines)
+	love.graphics.setCanvas(prevcanvas)
+	love.graphics.draw(self.canvas, self.x, self.y, math.rad(self.r), self.sx, self.sy, self.ox, self.oy)
+end
+'''

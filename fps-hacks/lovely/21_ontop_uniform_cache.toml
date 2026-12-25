@@ -1,0 +1,91 @@
+[manifest]
+version = "1.0.0"
+dump_lua = true
+priority = 0
+
+# ===========================================================================
+# startOnTopShader uniform cache
+#
+# Every frame GameManager:startOnTopShader sent 22 uniforms to shaders.ontop,
+# including static constants (fisheye values, glitch strengths/resolutions,
+# period, pixelate, effect-canvas references, oldColors) and values that only
+# change when events drive them. The cache remembers the last sent value per
+# uniform and skips identical sends; changing values (time, wave offsets,
+# strengths, fisheye scale, effectCanvasOldColors, etc.) are still sent on the
+# same frame. All state updates (time, wave offsets, wave flip multipliers,
+# shuv palette fields, shader binding) are identical to the original function.
+# ===========================================================================
+[[patches]]
+[patches.pattern]
+target = "obj/GameManager.lua"
+pattern = "return GameManager"
+position = "before"
+match_indent = true
+times = 1
+payload = '''
+-- [ontop uniform fast path] send only changed shaders.ontop uniforms
+local gameManagerOntopSent = {}
+
+local function gameManagerSendOntop(name, value)
+	if gameManagerOntopSent[name] ~= value then
+		shaders.ontop:send(name, value)
+		gameManagerOntopSent[name] = value
+	end
+end
+
+function GameManager:startOnTopShader()
+	if not cs.paused then
+		cs.vfx.time = cs.vfx.time + love.timer.getDelta()
+	end
+	cs.vfx.hwaves.offset = cs.vfx.hwaves.offset + cs.vfx.hwaves.offsetDelta * love.timer.getDelta()
+	cs.vfx.vwaves.offset = cs.vfx.vwaves.offset + cs.vfx.vwaves.offsetDelta * love.timer.getDelta()
+	if cs.vfx.hwaves.flip then
+		cs.vfx.hwaves.flipMult = cs.vfx.hwaves.flipMult * -1
+	else
+		cs.vfx.hwaves.flipMult = 1
+	end
+	if cs.vfx.vwaves.flip then
+		cs.vfx.vwaves.flipMult = cs.vfx.vwaves.flipMult * -1
+	else
+		cs.vfx.vwaves.flipMult = 1
+	end
+
+	local vfx = cs.vfx
+	gameManagerSendOntop('time', vfx.time)
+
+	gameManagerSendOntop('hglitch_strength', vfx.hglitch.strength)
+	gameManagerSendOntop('hglitch_resolution', vfx.hglitch.resolution)
+
+	gameManagerSendOntop('vglitch_strength', vfx.vglitch.strength)
+	gameManagerSendOntop('vglitch_resolution', vfx.vglitch.resolution)
+
+	gameManagerSendOntop('hwaves_strength', vfx.hwaves.strength * vfx.hwaves.flipMult)
+	gameManagerSendOntop('hwaves_period', vfx.hwaves.period)
+	gameManagerSendOntop('hwaves_offset', vfx.hwaves.offset)
+
+	gameManagerSendOntop('vwaves_strength', vfx.vwaves.strength * vfx.vwaves.flipMult)
+	gameManagerSendOntop('vwaves_period', vfx.vwaves.period)
+	gameManagerSendOntop('vwaves_offset', vfx.vwaves.offset)
+
+	gameManagerSendOntop('fisheye_x', vfx.fisheye.x * vfx.fisheye.strength)
+	gameManagerSendOntop('fisheye_y', vfx.fisheye.y * vfx.fisheye.strength)
+	gameManagerSendOntop('fisheye_scale_x', vfx.fisheye.sx * vfx.fisheye.scale)
+	gameManagerSendOntop('fisheye_scale_y', vfx.fisheye.sy * vfx.fisheye.scale)
+
+	gameManagerSendOntop('pixelate', vfx.pixelate)
+	gameManagerSendOntop('effectCanvasRecolor', vfx.effectCanvas.recolor)
+	gameManagerSendOntop('effectCanvasDisplace', vfx.effectCanvas.displace)
+	gameManagerSendOntop('effectCanvasOldColors', vfx.effectCanvas.oldColors)
+
+	if savedata.options.accessibility.vfx == 'full' then
+		love.graphics.setShader(shaders.ontop)
+	else --no on top effects in decreased vfx mode
+		love.graphics.setShader()
+	end
+
+	shuv.hueShift = cs.vfx.hueShift
+	shuv.flashStrength = cs.vfx.flashStrength
+	shuv.flashColor = cs.vfx.flashColor
+	shuv.invertColors = cs.vfx.invertColors
+end
+'''
