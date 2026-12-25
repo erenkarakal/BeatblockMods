@@ -3,6 +3,8 @@
 Allows you to record runs, play them back, and export them as video.\
 This mod is still work in progress, and may not work outside Windows!
 
+Heavily inspired by [bxt-rs](https://github.com/YaLTeR/bxt-rs/)
+
 ## Install
 
 Download the mod and unzip it inside the Mods folder.
